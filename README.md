@@ -172,6 +172,10 @@ the taskbar to keep it visible. Its right-click menu has "Start at login".
 
 Windows first, with no WSL. Linux is supported for `srmd` and `srmctl`, because the servers run Ubuntu.
 
+This repo is public, so examples, demo data, tests and plans use generic names only: `build-box`,
+`office-server`, `storage`, `workstation`, `Workshop` and `*.tailnet.example`. Real hostnames, domains,
+site names, usernames and project names stay in local config under `~/.srm/` and never go in a commit.
+
 ## License
 
 MIT
