@@ -124,6 +124,7 @@ mod tests {
                 cwd: None,
                 session: None,
                 low: false,
+                queued_since: None,
             },
             requested_at: 5,
             granted_at: 6,

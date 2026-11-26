@@ -54,6 +54,10 @@ fn describe_wait(amount: u32, pool: &str, free: u32, capacity: u32, holders: &[L
 /// exact pile-up this exists to stop.
 async fn acquire(request: &LeaseRequest) -> Result<Held> {
     let requested_at = now_ms();
+    let request = &LeaseRequest {
+        queued_since: Some(requested_at),
+        ..request.clone()
+    };
     let mut rejoining = false;
     loop {
         let mut client = Client::connect_or_spawn().await?;

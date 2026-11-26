@@ -50,7 +50,7 @@ a repo can't build.
 **A lease is a connection.** Clients talk to `srmd` over a named pipe (`\\.\pipe\srmd`, or a Unix
 socket), one JSON object per line. There's no release message: when a client exits, crashes or is
 killed, its connection closes and its slots come back at that moment. If the daemon itself restarts,
-running work keeps going and rejoins the count.
+running work keeps going and rejoins the count, and queued work rejoins the queue in its old place.
 
 **The queue is fair, without wasting slots.** Requests are first come, first served, except that
 smaller ones may pass a big one into free slots while the big one has waited less than the grace

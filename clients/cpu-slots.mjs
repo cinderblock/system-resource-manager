@@ -175,6 +175,8 @@ export async function acquire(want, label, { onWait } = {}) {
     session: process.env.CLAUDE_CODE_SESSION_ID,
   };
   const requestedAt = Date.now();
+  // Sent on every try, so a rejoin after losing the daemon keeps its place in line.
+  const queued = { ...request, queued_since: requestedAt };
 
   let socket;
   let grantedAt;
@@ -191,7 +193,7 @@ export async function acquire(want, label, { onWait } = {}) {
     if (rejoining) await new Promise((resolve) => setTimeout(resolve, REJOIN_DELAY_MS));
 
     try {
-      const granted = await waitInLine(socket, request, onWait);
+      const granted = await waitInLine(socket, queued, onWait);
       if (granted) ({ grantedAt, waitedMs } = granted);
     } catch (e) {
       console.warn(`cpu-slots: ${e.message} — running unbudgeted.`);

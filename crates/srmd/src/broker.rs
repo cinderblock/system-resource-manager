@@ -109,21 +109,31 @@ impl Broker {
         self.next_id += 1;
         let amount = request.amount.clamp(1, pool.capacity);
         let capacity = pool.capacity;
+        let requested_at = request.queued_since.map_or(now, |since| since.min(now));
         self.index.insert(id, request.pool.clone());
-        pool.queue.push_back(Lease {
-            id,
-            pool: request.pool,
-            amount,
-            label: request.label,
-            pid: request.pid,
-            cwd: request.cwd,
-            repo,
-            session: request.session,
-            low: request.low,
-            requested_at: now,
-            granted_at: None,
-            usage: None,
-        });
+        // Oldest first. A rejoining waiter goes back where it was, not to the back.
+        let at = pool
+            .queue
+            .iter()
+            .position(|waiter| waiter.requested_at > requested_at)
+            .unwrap_or(pool.queue.len());
+        pool.queue.insert(
+            at,
+            Lease {
+                id,
+                pool: request.pool,
+                amount,
+                label: request.label,
+                pid: request.pid,
+                cwd: request.cwd,
+                repo,
+                session: request.session,
+                low: request.low,
+                requested_at,
+                granted_at: None,
+                usage: None,
+            },
+        );
 
         // Only this request is new, so only it can be the one let in.
         let grants = schedule(pool, grace, now);
@@ -131,7 +141,11 @@ impl Broker {
         if let Some(grant) = grants.into_iter().next() {
             return Ok(Outcome::Granted(grant));
         }
-        let position = pool.queue.len() as u32;
+        let position = pool
+            .queue
+            .iter()
+            .position(|waiter| waiter.id == id)
+            .map_or(pool.queue.len(), |i| i + 1) as u32;
         Ok(Outcome::Queued(Queued {
             lease: id,
             amount,
@@ -309,6 +323,7 @@ mod tests {
                 cwd: None,
                 session: None,
                 low: false,
+                queued_since: None,
             },
             None,
             at,
@@ -426,6 +441,64 @@ mod tests {
         assert_eq!(grants[0].lease, patient);
     }
 
+    fn rejoin(b: &mut Broker, amount: u32, since: Millis, at: Millis) -> Outcome {
+        b.request(
+            LeaseRequest {
+                pool: "cpu".into(),
+                amount,
+                label: format!("{amount} since {since}"),
+                pid: 1,
+                cwd: None,
+                session: None,
+                low: false,
+                queued_since: Some(since),
+            },
+            None,
+            at,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_rejoining_waiter_keeps_its_place_in_line() {
+        let mut b = broker(1);
+        let holder = id(&ask(&mut b, 1, 0));
+        let newer = id(&ask(&mut b, 1, 50_000));
+        // Queued since 10 s, lost the daemon, and is back at 60 s: still ahead of `newer`.
+        let older = rejoin(&mut b, 1, 10_000, 60_000);
+        match &older {
+            Outcome::Queued(q) => assert_eq!(q.position, 1),
+            other => panic!("{other:?}"),
+        }
+        let (_, grants) = b.release(holder, 70_000);
+        assert_eq!(grants[0].lease, id(&older));
+        assert_eq!(grants[0].waited_ms, 60_000);
+        assert!(b.snapshot()[0].waiters.iter().any(|w| w.id == newer));
+    }
+
+    #[test]
+    fn a_rejoining_waiter_past_its_grace_reserves_at_once() {
+        let mut b = broker(4);
+        ask(&mut b, 3, 0);
+        let big = rejoin(&mut b, 4, 0, GRACE + 5);
+        assert!(!granted(&big));
+        assert!(
+            !granted(&ask(&mut b, 1, GRACE + 6)),
+            "it has waited its turn already, so nothing passes it"
+        );
+    }
+
+    #[test]
+    fn a_time_from_the_future_counts_as_now() {
+        let mut b = broker(1);
+        ask(&mut b, 1, 0);
+        let first = id(&ask(&mut b, 1, 1_000));
+        rejoin(&mut b, 1, 999_999, 2_000);
+        let waiters = &b.snapshot()[0].waiters;
+        assert_eq!(waiters[0].id, first);
+        assert_eq!(waiters[1].requested_at, 2_000);
+    }
+
     #[test]
     fn releasing_twice_is_harmless() {
         let mut b = broker(1);
@@ -446,6 +519,7 @@ mod tests {
             cwd: None,
             session: None,
             low: false,
+            queued_since: None,
         };
         b.adopt(request, None, 0, 0).unwrap();
         let pool = &b.snapshot()[0];
@@ -472,6 +546,7 @@ mod tests {
                 cwd: None,
                 session: None,
                 low: false,
+                queued_since: None,
             },
             None,
             0,
@@ -490,6 +565,7 @@ mod tests {
             cwd: None,
             session: None,
             low: false,
+            queued_since: None,
         };
         assert!(b.request(request, None, 0).is_err());
     }
@@ -517,6 +593,7 @@ mod tests {
             cwd: None,
             session: None,
             low: false,
+            queued_since: None,
         };
         let lease = id(&b.request(request, None, 0).unwrap());
         let only_cpu = BTreeMap::from([("cpu".to_string(), 1)]);

@@ -47,6 +47,11 @@ pub struct LeaseRequest {
     pub session: Option<String>,
     #[serde(default)]
     pub low: bool,
+    /// When this client first asked. A client that lost the daemon while queued sends
+    /// its original time on rejoining, so it keeps its place in line instead of going
+    /// to the back. The daemon never takes a time later than its own clock.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queued_since: Option<Millis>,
 }
 
 fn default_pool() -> String {

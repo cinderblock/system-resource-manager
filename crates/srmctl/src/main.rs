@@ -89,6 +89,7 @@ fn lease_request(
             .map(|dir| dir.to_string_lossy().into_owned()),
         session: std::env::var("CLAUDE_CODE_SESSION_ID").ok(),
         low,
+        queued_since: None,
     }
 }
 
