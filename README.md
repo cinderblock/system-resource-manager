@@ -64,8 +64,14 @@ see, and short-lived compilers are most of a build. Nothing can leave the job: C
 their children out of any job that permits it, which would lose everything run through `bash -c`. `srmctl history` compares this with what was
 claimed, so wrong slot counts are visible.
 
-**Work outside the budget shows up anyway.** The sampler spots build tools staying busy outside any
-lease and lists them, with the tree they belong to.
+**Work outside the budget shows up anyway.** `srmctl status` shows how many cores the machine is
+using beyond every lease, as one total. Under it, the sampler names build tools staying busy outside
+any lease, with the tree they belong to. The total is usually bigger than the named part, because
+short-lived processes (a test runner's children, a simulator started per test) finish between samples.
+
+**Holders that mostly wait are pointed out.** `status` shows each lease's average use since its grant
+beside the live reading, and marks a holder that has averaged under a quarter of its claim for 10
+minutes while others wait.
 
 ## Configuration
 
