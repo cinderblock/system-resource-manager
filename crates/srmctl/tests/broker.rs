@@ -96,6 +96,39 @@ fn stopping_the_daemon_sticks_while_work_is_running() {
     holder.wait().unwrap();
 }
 
+/// Agent harnesses stop a command by killing its process tree, which follows parent
+/// links. The daemon must not be in the tree of the run that happened to start it.
+#[cfg(windows)]
+#[test]
+fn killing_the_tree_of_the_run_that_started_the_daemon_leaves_the_daemon() {
+    let env = Env::new(&capacity(2));
+    let mut holder = env.start(&["run", "--slots", "1", "--", "node", "-e", SLEEP]);
+    env.wait_for_pool("the holder", |p| p["used"] == 1);
+    let started_at = env.status()["local"]["node"]["started_at"].clone();
+
+    let killed = common::hidden("taskkill")
+        .args(["/T", "/F", "/PID", &holder.id().to_string()])
+        .output()
+        .unwrap();
+    assert!(killed.status.success(), "{killed:?}");
+    holder.wait().unwrap();
+    std::thread::sleep(Duration::from_secs(1));
+
+    // `daemon status` only looks; `status` would start a new daemon and hide the loss.
+    let output = env.run(&["daemon", "status"]);
+    assert!(
+        String::from_utf8_lossy(&output.stdout).starts_with("running"),
+        "{output:?}"
+    );
+    let pool = env.wait_for_pool("the slot back", |p| p["used"] == 0);
+    assert_eq!(pool["capacity"], 2);
+    assert_eq!(
+        env.status()["local"]["node"]["started_at"],
+        started_at,
+        "the same daemon"
+    );
+}
+
 #[test]
 fn the_exit_code_comes_through() {
     let env = Env::new("");

@@ -3,7 +3,7 @@
 use crate::config;
 use crate::wire::{read_message, write_message, Request, Response};
 use anyhow::{anyhow, Context, Result};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::io::{split, BufReader, ReadHalf, WriteHalf};
 
@@ -109,6 +109,24 @@ fn daemon_path() -> PathBuf {
     PathBuf::from(name)
 }
 
+/// Start the daemon through `srmd --detach`, which starts the real daemon and exits at
+/// once.
+///
+/// The extra hop is what lets the daemon outlive the client that started it. Agent
+/// harnesses stop a command by killing its process tree, found through parent links,
+/// and a job breakaway does nothing against that. A daemon started straight from
+/// `srmctl run` stays that run's child for hours, so stopping the run killed the daemon
+/// too, and with it every lease's count and every waiter's place. Started through a
+/// launcher that has already exited, the daemon has no living parent for a tree kill to
+/// follow. (Ending the whole session is different: see `start_detached`.)
+fn spawn_daemon() -> Result<()> {
+    let path = daemon_path();
+    start_detached(&path, &["--detach"]).with_context(|| format!("starting {}", path.display()))
+}
+
+/// Start `program` with no console, no inherited handles, in its own process group, and
+/// out of the caller's job where the job allows it. Doesn't wait for it.
+///
 /// Started by hand rather than with `Command`, because `Command` always asks for handle
 /// inheritance, and `CreateProcess` then passes on *every* inheritable handle in the
 /// process, not only the three it's given. A pipe reaches us that way without being our
@@ -116,7 +134,7 @@ fn daemon_path() -> PathBuf {
 /// handle. Handing it to the daemon keeps it open for the daemon's whole life, so whatever
 /// is reading that pipe (an agent's shell tool, say) waits forever for an end of file.
 #[cfg(windows)]
-fn spawn_daemon() -> Result<()> {
+pub fn start_detached(program: &Path, args: &[&str]) -> std::io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     use std::ptr::null;
     use windows_sys::Win32::Foundation::CloseHandle;
@@ -125,7 +143,6 @@ fn spawn_daemon() -> Result<()> {
         PROCESS_INFORMATION, STARTUPINFOW,
     };
 
-    let path = daemon_path();
     let directory: Vec<u16> = startup_dir()
         .as_os_str()
         .encode_wide()
@@ -133,10 +150,15 @@ fn spawn_daemon() -> Result<()> {
         .collect();
 
     let start = |flags: u32| -> std::io::Result<()> {
+        // Our own arguments are plain words, so quoting the path is all this needs.
         let mut command: Vec<u16> = "\""
             .encode_utf16()
-            .chain(path.as_os_str().encode_wide())
+            .chain(program.as_os_str().encode_wide())
             .chain("\"".encode_utf16())
+            .chain(
+                args.iter()
+                    .flat_map(|arg| " ".encode_utf16().chain(arg.encode_utf16())),
+            )
             .chain(Some(0))
             .collect();
         // SAFETY: all-zero is valid for both structs once `cb` is set.
@@ -172,27 +194,26 @@ fn spawn_daemon() -> Result<()> {
     };
 
     let base = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP;
-    // Agents run inside job objects that kill everything when they end, and the daemon
-    // must survive the session that happened to start it. Breakaway is refused if the job
-    // forbids it, and then being inside the job is still better than not running.
-    start(base | CREATE_BREAKAWAY_FROM_JOB)
-        .or_else(|_| start(base))
-        .with_context(|| format!("starting {}", path.display()))
+    // Agent sessions run in a job that kills everything in it when it closes and refuses
+    // breakaway. Inside it is still better than not running; the daemon warns about it.
+    start(base | CREATE_BREAKAWAY_FROM_JOB).or_else(|_| start(base))
 }
 
 #[cfg(unix)]
-fn spawn_daemon() -> Result<()> {
+pub fn start_detached(program: &Path, args: &[&str]) -> std::io::Result<()> {
     use std::os::unix::process::CommandExt;
 
-    let path = daemon_path();
-    std::process::Command::new(&path)
+    let mut child = std::process::Command::new(program)
+        .args(args)
         .current_dir(startup_dir())
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .process_group(0)
-        .spawn()
-        .with_context(|| format!("starting {}", path.display()))?;
+        .spawn()?;
+    // Reap it whenever it exits, so a launcher doesn't linger as a zombie under a
+    // long-running client. A daemon outlives the launcher that waits on it, which is fine.
+    std::thread::spawn(move || child.wait());
     Ok(())
 }
 

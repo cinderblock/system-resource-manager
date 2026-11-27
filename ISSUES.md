@@ -17,14 +17,14 @@ Check `Get-Process srmd | Select HandleCount` after a few days of real use.
 A degraded asset shows `disk 93% full · disk 93% · cpu 12%`: the probe's warning and the
 gauge say the same thing (`app/src/lib/FleetView.svelte`).
 
-## Tray app and daemon stopped without a trace
+## Tray app stopped without a trace
 
 `srm-tray` started 2026-10-30 5:35 PM PDT (00:35Z) and was gone by 2026-10-31 2:31 PM PDT
-(21:31Z). `srmd` restarted at 9:26 PM PDT (04:26Z), and its log has no `stopping` line before
-that, so it didn't exit normally. There was no reboot, Application log entry or WER report.
-The T3 Code host restarted around 6:33 PM PDT (01:33Z), which may be related but isn't proven.
-`IsProcessInJob` can't settle it: Explorer and every desktop app here are in a job too. A Rust
-panic exits quietly, and `srm-tray` writes no log, so its next exit would be just as blank.
+(21:31Z). There was no reboot, Application log entry or WER report. A Rust panic exits quietly,
+and `srm-tray` writes no log, so its next exit would be just as blank.
+
+(`srmd` died the same way, several times. That was a process-tree kill of the agent command that
+had started it, and is fixed by starting it through `srmd --detach`.)
 
 ## Nothing starts the tray app for you
 

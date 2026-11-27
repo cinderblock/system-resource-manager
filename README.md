@@ -42,6 +42,8 @@ try { /* ... */ } finally { release(); }
 ```
 
 The daemon needs no setup. Whichever client first finds it missing starts it, and it keeps running.
+It starts through `srmd --detach`, which exits at once, so killing the process tree of the command
+that started it (what agent harnesses do to stop a command) leaves the daemon alone.
 If it can't be reached, commands run anyway with a warning: a courtesy layer must never be the reason
 a repo can't build.
 

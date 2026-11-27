@@ -5,6 +5,7 @@
 
 mod broker;
 mod history;
+mod jobs;
 mod listener;
 mod metrics;
 mod network;
@@ -154,6 +155,18 @@ async fn main() -> Result<()> {
     // Before anything that can fail: a daemon is started detached, so this log is the
     // only place a failure can be seen.
     init_logging(&home)?;
+
+    // The launcher clients start (see `srm_proto::client`): start the real daemon and get
+    // out of the way, so it has no living parent for a process-tree kill to follow.
+    if std::env::args().any(|a| a == "--detach") {
+        let exe = std::env::current_exe().context("finding srmd")?;
+        if let Err(e) = srm_proto::client::start_detached(&exe, &[]) {
+            tracing::error!("starting the daemon: {e}");
+            return Err(e.into());
+        }
+        return Ok(());
+    }
+
     if let Err(e) = run(home).await {
         tracing::error!("{e:#}");
         return Err(e);
@@ -170,6 +183,11 @@ async fn run(home: std::path::PathBuf) -> Result<()> {
     let config = Config::load()?;
     let node = node_info(&config, &home)?;
     tracing::info!(endpoint, name = node.name, "srmd {} starting", node.version);
+    if jobs::dies_with_its_job() {
+        tracing::warn!(
+            "inside a job that kills its processes when it closes and refuses breakaway, so              this daemon stops when whoever owns that job exits"
+        );
+    }
 
     let history = History::open(&home.join("history.sqlite"))?;
     let shared = Arc::new(Shared::new(&config, node, history));
