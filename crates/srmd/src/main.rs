@@ -185,7 +185,8 @@ async fn run(home: std::path::PathBuf) -> Result<()> {
     tracing::info!(endpoint, name = node.name, "srmd {} starting", node.version);
     if jobs::dies_with_its_job() {
         tracing::warn!(
-            "inside a job that kills its processes when it closes and refuses breakaway, so              this daemon stops when whoever owns that job exits"
+            "inside a job that kills its processes when it closes and refuses breakaway, \
+             so this daemon stops when whoever owns that job exits"
         );
     }
 
