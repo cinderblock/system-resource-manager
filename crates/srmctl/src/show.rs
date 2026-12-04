@@ -27,6 +27,10 @@ fn duration(ms: i64) -> String {
 const IDLE_AFTER_MS: i64 = 10 * 60 * 1000;
 /// Below this share of its claim, on average, a holder is mostly waiting, not working.
 const IDLE_SHARE: f64 = 0.25;
+/// A hold this long, while someone has waited `LONG_WAIT_MS`, should be leasing per unit
+/// of work instead.
+const LONG_HOLD_MS: i64 = 60 * 60 * 1000;
+const LONG_WAIT_MS: i64 = 30 * 60 * 1000;
 
 /// Average cores since the grant. The live figure is a 2 s reading, which says little
 /// about a run that alternates bursts and pauses (a benchmark, a test suite's setup).
@@ -44,7 +48,15 @@ fn idles_while_others_wait(lease: &Lease, waiting: usize, now: i64) -> bool {
         && average_cores(lease, now).is_some_and(|avg| avg < lease.amount as f64 * IDLE_SHARE)
 }
 
-fn lease_line(out: &mut String, lease: &Lease, now: i64, waiting: usize) {
+/// How long the longest waiter has waited, for a holder held long enough to matter.
+fn long_hold(lease: &Lease, waiters: &[Lease], now: i64) -> Option<i64> {
+    let held_ms = now - lease.granted_at?;
+    let longest = now - waiters.iter().map(|w| w.requested_at).min()?;
+    (held_ms >= LONG_HOLD_MS && longest >= LONG_WAIT_MS).then_some(longest)
+}
+
+fn lease_line(out: &mut String, lease: &Lease, now: i64, waiters: &[Lease]) {
+    let waiting = waiters.len();
     let since = lease.granted_at.unwrap_or(lease.requested_at);
     let _ = write!(
         out,
@@ -58,6 +70,14 @@ fn lease_line(out: &mut String, lease: &Lease, now: i64, waiting: usize) {
         let _ = write!(out, "  [{repo}]");
     }
     let _ = writeln!(out);
+    if let Some(longest) = long_hold(lease, waiters, now) {
+        let _ = writeln!(
+            out,
+            "        ! held {} while {waiting} wait (longest {})",
+            duration(now - since),
+            duration(longest)
+        );
+    }
     if let Some(usage) = &lease.usage {
         let _ = write!(out, "        using {:.1} cores", usage.cores);
         if let Some(avg) = average_cores(lease, now) {
@@ -96,12 +116,12 @@ fn pool(out: &mut String, pool: &Pool, now: i64) {
         pool.name, pool.used, pool.capacity
     );
     for lease in &pool.holders {
-        lease_line(out, lease, now, pool.waiters.len());
+        lease_line(out, lease, now, &pool.waiters);
     }
     if !pool.waiters.is_empty() {
         let _ = writeln!(out, "  queued:");
         for lease in &pool.waiters {
-            lease_line(out, lease, now, 0);
+            lease_line(out, lease, now, &[]);
         }
     }
 }
@@ -328,5 +348,34 @@ mod tests {
             text.contains("! averaging under a quarter of its 2 slots while 1 wait"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn status_points_at_an_hour_long_hold_while_someone_has_waited_half_an_hour() {
+        let waiter_since = |at| Lease {
+            requested_at: at,
+            granted_at: None,
+            usage: None,
+            ..holder(1, 0.0, 0.0)
+        };
+        // Busy, so only the length of the hold is in question.
+        let long = snapshot(
+            90.0,
+            vec![holder(4, 3600.0 * 4.0, 4.0)],
+            vec![waiter_since(20 * MIN)],
+        );
+        let short = snapshot(
+            90.0,
+            vec![holder(4, 3600.0 * 4.0, 4.0)],
+            vec![waiter_since(45 * MIN)],
+        );
+        let (mut a, mut b) = (String::new(), String::new());
+        node(&mut a, &long);
+        node(&mut b, &short);
+        assert!(
+            a.contains("! held 1h00m while 1 wait (longest 40m00s)"),
+            "{a}"
+        );
+        assert!(!b.contains("! held"), "{b}");
     }
 }

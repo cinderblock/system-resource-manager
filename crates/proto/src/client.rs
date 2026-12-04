@@ -57,11 +57,12 @@ impl Client {
         if let Ok(client) = Self::connect().await {
             return Ok(client);
         }
-        spawn_daemon()?;
+        start_daemon()?;
         let mut last = None;
-        // A healthy start takes milliseconds. Waiting long is only ever waiting for a
-        // daemon that isn't coming, and that delays the real work.
-        for _ in 0..60 {
+        // A direct start takes milliseconds and Task Scheduler well under a second. Waiting
+        // long is only ever waiting for a daemon that isn't coming, and that delays the
+        // real work.
+        for _ in 0..100 {
             match Self::connect().await {
                 Ok(client) => return Ok(client),
                 Err(e) => last = Some(e),
@@ -118,10 +119,66 @@ fn daemon_path() -> PathBuf {
 /// `srmctl run` stays that run's child for hours, so stopping the run killed the daemon
 /// too, and with it every lease's count and every waiter's place. Started through a
 /// launcher that has already exited, the daemon has no living parent for a tree kill to
-/// follow. (Ending the whole session is different: see `start_detached`.)
+/// follow. (Ending the whole session is different: see `DAEMON_TASK`.)
 fn spawn_daemon() -> Result<()> {
     let path = daemon_path();
     start_detached(&path, &["--detach"]).with_context(|| format!("starting {}", path.display()))
+}
+
+/// The scheduled task that starts this machine's daemon, registered by
+/// `scripts/install.ps1`.
+///
+/// Agent sessions run their commands in a job that kills every process in it when the
+/// session's host exits, and that refuses breakaway, so no way of spawning gets a daemon
+/// out. Started that way, the daemon died at every restart of the agent host, and took
+/// every lease's count and every waiter's place with it. Task Scheduler starts it from
+/// outside any such job.
+#[cfg(windows)]
+pub const DAEMON_TASK: &str = r"\srm\srmd";
+
+#[cfg(windows)]
+fn start_daemon() -> Result<()> {
+    // Tests and second daemons (`SRM_HOME`, `SRM_ENDPOINT`) are private, so they start
+    // their own.
+    if !config::is_the_machine_daemon() {
+        return spawn_daemon();
+    }
+    match run_daemon_task() {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            eprintln!(
+                "srm: {e:#}. Starting srmd directly instead, so it stops when this agent \
+                 session's host exits. Run scripts/install.ps1 to register the task."
+            );
+            spawn_daemon()
+        }
+    }
+}
+
+#[cfg(unix)]
+fn start_daemon() -> Result<()> {
+    spawn_daemon()
+}
+
+#[cfg(windows)]
+fn run_daemon_task() -> Result<()> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let output = std::process::Command::new("schtasks")
+        .args(["/run", "/tn", DAEMON_TASK])
+        .stdin(std::process::Stdio::null())
+        // The tray app has no console, and schtasks would open one.
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .context("running schtasks")?;
+    if !output.status.success() {
+        return Err(anyhow!(
+            "Task Scheduler couldn't run {DAEMON_TASK} ({}): {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    Ok(())
 }
 
 /// Start `program` with no console, no inherited handles, in its own process group, and

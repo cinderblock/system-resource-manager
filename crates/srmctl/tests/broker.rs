@@ -110,7 +110,13 @@ fn killing_the_tree_of_the_run_that_started_the_daemon_leaves_the_daemon() {
         .args(["/T", "/F", "/PID", &holder.id().to_string()])
         .output()
         .unwrap();
-    assert!(killed.status.success(), "{killed:?}");
+    // The tree goes children first, and `srmctl` exits by itself once its child is gone, so
+    // the kill can reach it mid-exit, which Windows refuses as "Access is denied". Either
+    // way the tree was killed, which is what this is about.
+    assert!(
+        String::from_utf8_lossy(&killed.stdout).contains("SUCCESS"),
+        "{killed:?}"
+    );
     holder.wait().unwrap();
     std::thread::sleep(Duration::from_secs(1));
 
@@ -224,10 +230,10 @@ fn killing_a_holder_frees_its_slots_at_once() {
 #[cfg(windows)]
 #[test]
 fn killing_the_wrapper_while_it_starts_a_child_leaves_nothing_frozen() {
-    // A child starts suspended. Kill the wrapper before it resumes that child and, without
-    // kill-on-close until then, the child stays frozen forever, holding its inherited
-    // handles. Those kept a test run's output pipe open for 30 minutes. The lease is granted
-    // just before the spawn, so killing the moment it appears lands in that window.
+    // A child that exists outside its job while the wrapper is killed (started suspended,
+    // say, and not yet added) stays frozen for ever, holding its inherited handles. Those
+    // kept a test run's output pipe open for 30 minutes. The lease is granted just before
+    // the spawn, so killing the moment it appears lands in that window.
     let env = Env::new(&capacity(1));
     let marker = format!("frozen-{}", std::process::id());
     let script = format!("setTimeout(()=>{{}},8000,'{marker}')");
@@ -313,6 +319,41 @@ fn queued_work_keeps_waiting_through_a_daemon_restart() {
     holder.kill().unwrap();
     holder.wait().unwrap();
     assert!(waiter.wait().unwrap().success());
+}
+
+#[test]
+fn a_run_that_gives_up_in_line_gets_its_place_back_when_run_again() {
+    let env = Env::new(&capacity(1));
+    let mut holder = env.start(&["run", "--label", "holder", "--", "node", "-e", SLEEP]);
+    env.wait_for_pool("the holder", |p| p["used"] == 1);
+
+    let gave_up = env.run(&[
+        "run",
+        "--label",
+        "tests",
+        "--max-wait",
+        "2s",
+        "--",
+        "node",
+        "-e",
+        "",
+    ]);
+    assert_eq!(gave_up.status.code(), Some(75), "{gave_up:?}");
+    let said = String::from_utf8_lossy(&gave_up.stderr);
+    assert!(said.contains("Run the same command again"), "{said}");
+
+    let mut newer = env.start(&["run", "--label", "lint", "--", "node", "-e", ""]);
+    env.wait_for_pool("the newer one", |p| {
+        p["waiters"].as_array().unwrap().len() == 1
+    });
+    let mut rerun = env.start(&["run", "--label", "tests", "--", "node", "-e", ""]);
+    let pool = env.wait_for_pool("the rerun", |p| p["waiters"].as_array().unwrap().len() == 2);
+    assert_eq!(pool["waiters"][0]["label"], "tests", "{pool:#}");
+
+    holder.kill().unwrap();
+    holder.wait().unwrap();
+    assert!(rerun.wait().unwrap().success());
+    assert!(newer.wait().unwrap().success());
 }
 
 #[test]

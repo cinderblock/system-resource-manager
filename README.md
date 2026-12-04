@@ -26,6 +26,11 @@ srmctl run --slots 3 --label "svdsa tests" --low -- bun run test
 
 `--low` runs the whole process tree below normal priority, so it yields to anything interactive.
 
+In an agent session (`CLAUDE_CODE_SESSION_ID` is set), a run that is still queued after 110 minutes
+gives up before the harness's 2-hour limit kills it, and exits 75 (`EX_TEMPFAIL`) having run nothing.
+Running the same command again keeps its place. `--max-wait <minutes>` sets the limit; `0` waits for
+ever.
+
 ```
 srmctl status             what's running, queued, and outside the budget
 srmctl watch              the same, live
@@ -33,7 +38,8 @@ srmctl history            what work claimed against what it spent
 srmctl daemon start|stop|reload|status
 ```
 
-From JavaScript, when a tool already knows its own parallelism:
+From JavaScript, when a tool already knows its own parallelism (`release.contended` and
+`onContention` are below):
 
 ```js
 const { acquire } = await import(pathToFileURL(join(homedir(), ".claude/bin/cpu-slots.mjs")).href);
@@ -42,8 +48,13 @@ try { /* ... */ } finally { release(); }
 ```
 
 The daemon needs no setup. Whichever client first finds it missing starts it, and it keeps running.
-It starts through `srmd --detach`, which exits at once, so killing the process tree of the command
-that started it (what agent harnesses do to stop a command) leaves the daemon alone.
+On Windows that's through the scheduled task `\srm\srmd`, which `install.ps1` registers (it also
+starts at logon). Agent sessions run their commands in a job that kills everything inside when the
+session's host exits, and nothing spawned from inside can leave it, so a daemon started from an agent
+command would die with the session. Without the task, clients say so and start it directly. Private
+daemons (`SRM_HOME`, `SRM_ENDPOINT`), and every daemon elsewhere, start through `srmd --detach`, which
+exits at once, so killing the process tree of the command that started it (what agent harnesses do to
+stop a command) leaves the daemon alone.
 If it can't be reached, commands run anyway with a warning: a courtesy layer must never be the reason
 a repo can't build.
 
@@ -53,6 +64,18 @@ a repo can't build.
 socket), one JSON object per line. There's no release message: when a client exits, crashes or is
 killed, its connection closes and its slots come back at that moment. If the daemon itself restarts,
 running work keeps going and rejoins the count, and queued work rejoins the queue in its old place.
+
+**A place in line outlives its waiter.** A queued command killed for running too long (what agent
+harnesses do) used to go to the back when run again. When a waiter leaves, its place is kept for 15
+minutes under the same pool, session, directory and label, which is what running the same command
+again gives, and the rerun takes it back.
+
+**Holders hear who waits behind them.** A client that asks (`cpu-slots.mjs` always does) gets a
+`contention` message whenever the queue behind its pool changes: how many wait, and since when. Long
+work with natural pause points, like benchmark samples or test files, gives its slots back there and
+asks again, and keeps its place by asking with the same label. Nothing is ever preempted: stopping
+running work would corrupt its results, which is what the budget exists to prevent. `status` marks a
+lease held for over an hour while someone has waited more than 30 minutes.
 
 **The queue is fair, without wasting slots.** Requests are first come, first served, except that
 smaller ones may pass a big one into free slots while the big one has waited less than the grace
@@ -65,6 +88,12 @@ process list and a CPU total that includes processes that have already exited, w
 see, and short-lived compilers are most of a build. Nothing can leave the job: Cygwin and MSYS break
 their children out of any job that permits it, which would lose everything run through `bash -c`. `srmctl history` compares this with what was
 claimed, so wrong slot counts are visible.
+
+**Heavy commands outside the budget are stopped before they run.** `clients/compute-budget-hook.mjs`
+is a Claude Code `PreToolUse` hook, installed to `~/.claude/hooks/`. It denies a shell command that
+starts something heavy (`cargo test`, `bun test`, `playwright test`, `ctest`, …) outside `srmctl run`,
+`cpu-slots.mjs run` or `rbuild`, and tells the agent how to wrap it. `# srm: small` in the command
+lets a small one through. It does nothing on a machine without `srmctl`.
 
 **Work outside the budget shows up anyway.** `srmctl status` shows how many cores the machine is
 using beyond every lease, as one total. Under it, the sampler names build tools staying busy outside

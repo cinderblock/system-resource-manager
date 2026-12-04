@@ -3,6 +3,9 @@
 //! Started by whichever client first finds it missing, and left running. See
 //! `README.md` for the design.
 
+// Task Scheduler starts it in the user's session, where a console program opens a window.
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 mod broker;
 mod history;
 mod jobs;
@@ -186,7 +189,8 @@ async fn run(home: std::path::PathBuf) -> Result<()> {
     if jobs::dies_with_its_job() {
         tracing::warn!(
             "inside a job that kills its processes when it closes and refuses breakaway, \
-             so this daemon stops when whoever owns that job exits"
+             so this daemon stops when whoever owns that job exits (is the scheduled task \
+             registered? See scripts/install.ps1)"
         );
     }
 

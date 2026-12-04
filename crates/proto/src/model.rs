@@ -52,6 +52,20 @@ pub struct LeaseRequest {
     /// to the back. The daemon never takes a time later than its own clock.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub queued_since: Option<Millis>,
+    /// While held, send `contention` whenever the queue behind it changes, so work with
+    /// natural pause points can give its slots back and rejoin. Off for clients that
+    /// can't use it, which would read an unknown message as a broken connection.
+    #[serde(default)]
+    pub contention: bool,
+}
+
+/// Who is waiting in a pool, as told to its holders.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct Contention {
+    pub waiting: u32,
+    /// When the longest waiter first asked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oldest_since: Option<Millis>,
 }
 
 fn default_pool() -> String {

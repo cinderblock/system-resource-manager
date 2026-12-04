@@ -83,7 +83,7 @@ function open() {
     const socket = connect(ENDPOINT);
     socket.once("connect", () => {
       socket.removeListener("error", reject);
-      resolve(socket);
+      resolve(messages(socket));
     });
     socket.once("error", reject);
   });
@@ -102,24 +102,23 @@ function send(socket, message) {
   socket.write(`${JSON.stringify(message)}\n`);
 }
 
-/** Calls `onMessage` for each line, until it returns true. */
-function listen(socket, onMessage) {
+/**
+ * Emit each line from the daemon as a `message` event. One parser for the socket's
+ * life, so a message that arrives in the same chunk as the one before it is never lost
+ * between two listeners.
+ */
+function messages(socket) {
   let buffered = "";
-  const onData = (chunk) => {
+  socket.setEncoding("utf8");
+  socket.on("data", (chunk) => {
     buffered += chunk;
-    for (;;) {
-      const end = buffered.indexOf("\n");
-      if (end === -1) return;
+    for (let end; (end = buffered.indexOf("\n")) !== -1; ) {
       const line = buffered.slice(0, end);
       buffered = buffered.slice(end + 1);
-      if (onMessage(JSON.parse(line))) {
-        socket.removeListener("data", onData);
-        return;
-      }
+      socket.emit("message", JSON.parse(line));
     }
-  };
-  socket.setEncoding("utf8");
-  socket.on("data", onData);
+  });
+  return socket;
 }
 
 /** The shape holders have always had here, whatever the daemon calls things. */
@@ -141,20 +140,20 @@ function waitInLine(socket, request, onWait) {
   return new Promise((resolve, reject) => {
     socket.once("error", () => resolve(null));
     socket.once("close", () => resolve(null));
-    listen(socket, (message) => {
+    const onMessage = (message) => {
       if (message.type === "queued") {
         knownCapacity = message.capacity;
         onWait?.(message.amount, message.free, message.holders.map(holderView));
       } else if (message.type === "granted") {
         knownCapacity = message.capacity;
+        socket.off("message", onMessage);
         resolve({ grantedAt: message.granted_at, waitedMs: message.waited_ms });
-        return true;
       } else if (message.type === "error") {
+        socket.off("message", onMessage);
         reject(new Error(message.message));
-        return true;
       }
-      return false;
-    });
+    };
+    socket.on("message", onMessage);
     send(socket, { type: "acquire", ...request });
   });
 }
@@ -163,16 +162,32 @@ function waitInLine(socket, request, onWait) {
  * Claim `want` slots, waiting until they're free. Returns a release function, with
  * `.waitedMs` on it.
  *
+ * While held, `release.contended` is `{ waiting, oldestSince }` when others wait for this
+ * pool, and `null` otherwise, and `onContention` hears each change. Work that runs long
+ * and has natural pause points (between benchmark samples, between test files) should
+ * check it there, release, and acquire again: the queue is first come, first served, so
+ * the waiters go first, and asking again with the same label within 15 minutes of
+ * leaving a queue gets that place back.
+ *
  * A request larger than the whole budget is clamped rather than deadlocking on slots
  * that can never exist.
  */
-export async function acquire(want, label, { onWait } = {}) {
+export async function acquire(want, label, { onWait, onContention } = {}) {
   const request = {
     amount: want,
     label: label ?? "unlabelled",
     pid: process.pid,
     cwd: process.cwd(),
     session: process.env.CLAUDE_CODE_SESSION_ID,
+    contention: true,
+  };
+  let contended = null;
+  const hear = (message) => {
+    if (message.type !== "contention") return;
+    contended = message.waiting
+      ? { waiting: message.waiting, oldestSince: message.oldest_since }
+      : null;
+    onContention?.(contended);
   };
   const requestedAt = Date.now();
   // Sent on every try, so a rejoin after losing the daemon keeps its place in line.
@@ -184,6 +199,7 @@ export async function acquire(want, label, { onWait } = {}) {
   for (let rejoining = false; waitedMs === undefined; rejoining = true) {
     try {
       socket = await openOrStart();
+      socket.on("message", hear);
     } catch {
       console.warn(`cpu-slots: no broker at ${ENDPOINT} — running unbudgeted.`);
       return Object.assign(() => {}, { waitedMs: 0 });
@@ -225,6 +241,7 @@ export async function acquire(want, label, { onWait } = {}) {
       // Only ever connect. Starting one here would undo `srmctl daemon stop`.
       const fresh = await open();
       if (released) return fresh.destroy();
+      fresh.on("message", hear);
       send(fresh, {
         type: "adopt",
         ...request,
@@ -244,6 +261,7 @@ export async function acquire(want, label, { onWait } = {}) {
     socket.destroy();
   };
   release.waitedMs = waitedMs;
+  Object.defineProperty(release, "contended", { get: () => contended });
   return release;
 }
 

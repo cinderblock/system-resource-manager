@@ -37,6 +37,25 @@ pub struct State {
     pub unbrokered: Vec<ProcessGroup>,
     pub peers: Vec<Peer>,
     pub assets: Vec<Asset>,
+    /// Per pool, for holders that asked to hear who waits behind them.
+    contention: HashMap<String, watch::Sender<Contention>>,
+}
+
+impl State {
+    /// Tell holders about any change in who waits. Call after every broker change.
+    fn publish_contention(&mut self) {
+        for (pool, now) in self.broker.contention() {
+            match self.contention.get(pool) {
+                Some(sender) => {
+                    sender.send_if_modified(|was| std::mem::replace(was, now) != now);
+                }
+                None => {
+                    self.contention
+                        .insert(pool.to_string(), watch::Sender::new(now));
+                }
+            }
+        }
+    }
 }
 
 pub struct Shared {
@@ -93,6 +112,7 @@ impl Shared {
                 unbrokered: Vec::new(),
                 peers: Vec::new(),
                 assets: Vec::new(),
+                contention: HashMap::new(),
             }),
             node,
             history,
@@ -137,6 +157,7 @@ impl Shared {
                 }
             }
         };
+        state.publish_contention();
         drop(state);
         self.touched();
         Ok(claim)
@@ -154,6 +175,7 @@ impl Shared {
             .broker
             .adopt(request, repo, requested_at, granted_at)?;
         state.tracks.insert(grant.lease, Track::default());
+        state.publish_contention();
         drop(state);
         self.touched();
         Ok(grant)
@@ -187,6 +209,7 @@ impl Shared {
             let track = state.tracks.remove(&lease);
             let (finished, grants) = state.broker.release(lease, now);
             deliver(&mut state, grants);
+            state.publish_contention();
             let usage = finished
                 .as_ref()
                 .and_then(|l| l.usage.clone())
@@ -220,9 +243,23 @@ impl Shared {
         let mut state = self.lock();
         let grants = state.broker.reconfigure(pools, grace, now_ms());
         deliver(&mut state, grants);
+        state.publish_contention();
         drop(state);
         self.config.send_replace(config.clone());
         self.touched();
+    }
+
+    /// Who waits in `pool`, now and as it changes.
+    pub fn contention(&self, pool: &str) -> watch::Receiver<Contention> {
+        let mut state = self.lock();
+        state.publish_contention();
+        let mut receiver = match state.contention.get(pool) {
+            Some(sender) => sender.subscribe(),
+            // A pool the broker doesn't know never has waiters.
+            None => watch::channel(Contention::default()).1,
+        };
+        receiver.mark_changed();
+        receiver
     }
 
     pub fn set_peers(&self, peers: Vec<Peer>) {

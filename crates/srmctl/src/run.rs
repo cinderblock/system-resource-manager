@@ -15,10 +15,16 @@ const RECONNECT_INTERVAL: Duration = Duration::from_secs(2);
 const FINAL_REPORT_TIMEOUT: Duration = Duration::from_secs(1);
 /// Longer than `RECONNECT_INTERVAL`, so running work gets back in first.
 const REJOIN_DELAY: Duration = Duration::from_secs(3);
+/// Agent harnesses kill a command after 2 hours. Giving up first means the agent hears
+/// why, and the daemon keeps the place in line for the rerun.
+pub const AGENT_MAX_WAIT: Duration = Duration::from_secs(110 * 60);
+/// `EX_TEMPFAIL`: still queued, nothing ran, try again.
+const STILL_QUEUED: i32 = 75;
 
 pub struct Options {
     pub request: LeaseRequest,
     pub command: Vec<String>,
+    pub max_wait: Option<Duration>,
 }
 
 struct Grant {
@@ -130,6 +136,14 @@ async fn wait_in_line(
     }
 }
 
+fn describe(limit: Duration) -> String {
+    match limit.as_secs() {
+        secs if secs % 3600 == 0 => format!("{}h", secs / 3600),
+        secs if secs % 60 == 0 => format!("{}m", secs / 60),
+        secs => format!("{secs}s"),
+    }
+}
+
 async fn report(client: &mut Client, job: &Option<Arc<Job>>) -> std::io::Result<()> {
     if let Some(usage) = job.as_ref().and_then(|job| job.usage()) {
         client
@@ -210,9 +224,26 @@ fn program(command: &[String]) -> Command {
 }
 
 pub async fn run(options: Options) -> Result<i32> {
-    let Options { request, command } = options;
+    let Options {
+        request,
+        command,
+        max_wait,
+    } = options;
 
-    let held = match acquire(&request).await {
+    let acquired = match max_wait {
+        None => acquire(&request).await,
+        Some(limit) => match tokio::time::timeout(limit, acquire(&request)).await {
+            Ok(acquired) => acquired,
+            Err(_) => {
+                eprintln!(
+                    "srmctl: still queued after {}, so giving up before a time limit kills                      this; nothing ran. Run the same command again within 15 minutes to keep                      this place in line.",
+                    describe(limit)
+                );
+                return Ok(STILL_QUEUED);
+            }
+        },
+    };
+    let held = match acquired {
         Ok(held) => Some(held),
         Err(e) => {
             // A courtesy layer must never be the reason a repo can't build.

@@ -21,6 +21,12 @@ pub fn config_path() -> PathBuf {
     home().join("config.toml")
 }
 
+/// Whether this is the machine's own daemon, rather than a private one for a test or a
+/// second local daemon.
+pub fn is_the_machine_daemon() -> bool {
+    std::env::var_os("SRM_HOME").is_none() && std::env::var_os("SRM_ENDPOINT").is_none()
+}
+
 /// Where `srmd` listens: a pipe name on Windows, a socket path elsewhere.
 pub fn endpoint() -> String {
     if let Ok(endpoint) = std::env::var("SRM_ENDPOINT") {

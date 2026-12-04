@@ -10,6 +10,7 @@ use srm_proto::client::Client;
 use srm_proto::config;
 use srm_proto::wire::{Request, Response};
 use srm_proto::{LeaseRequest, DEFAULT_POOL};
+use std::time::Duration;
 
 #[derive(Parser)]
 #[command(
@@ -36,6 +37,11 @@ enum Command {
         /// Run below normal priority, so it yields to anything interactive
         #[arg(long)]
         low: bool,
+        /// Give up if still queued after this long (`90s`, `110m`, `2h`; a bare number is
+        /// minutes; `0` waits for ever), exiting 75 having run nothing. Defaults to 110m in
+        /// an agent session, before the harness's 2-hour limit kills it
+        #[arg(long, value_name = "DURATION", value_parser = parse_wait)]
+        max_wait: Option<Duration>,
         #[arg(last = true, required = true)]
         command: Vec<String>,
     },
@@ -72,6 +78,32 @@ enum DaemonAction {
     Status,
 }
 
+fn parse_wait(text: &str) -> Result<Duration, String> {
+    let (number, unit) = match text.find(|c: char| !c.is_ascii_digit()) {
+        Some(at) => text.split_at(at),
+        None => (text, "m"),
+    };
+    let n: u64 = number
+        .parse()
+        .map_err(|_| format!("{text:?} isn't a duration like 90s, 110m or 2h"))?;
+    let secs = match unit {
+        "s" => n,
+        "m" => n * 60,
+        "h" => n * 3600,
+        _ => return Err(format!("{text:?}: the unit must be s, m or h")),
+    };
+    Ok(Duration::from_secs(secs))
+}
+
+/// `None` waits for ever.
+fn max_wait(asked: Option<Duration>) -> Option<Duration> {
+    match asked {
+        Some(limit) if limit.is_zero() => None,
+        Some(limit) => Some(limit),
+        None => std::env::var_os("CLAUDE_CODE_SESSION_ID").map(|_| run::AGENT_MAX_WAIT),
+    }
+}
+
 fn lease_request(
     slots: u32,
     pool: String,
@@ -90,6 +122,7 @@ fn lease_request(
         session: std::env::var("CLAUDE_CODE_SESSION_ID").ok(),
         low,
         queued_since: None,
+        contention: false,
     }
 }
 
@@ -164,10 +197,16 @@ async fn main() -> Result<()> {
             pool,
             label,
             low,
+            max_wait: asked,
             command,
         } => {
             let request = lease_request(slots, pool, label, low, &command);
-            run::run(run::Options { request, command }).await?
+            run::run(run::Options {
+                request,
+                command,
+                max_wait: max_wait(asked),
+            })
+            .await?
         }
         Command::Status { json } => status(json).await.map(|()| 0)?,
         Command::Watch => watch().await.map(|()| 0)?,
@@ -175,4 +214,28 @@ async fn main() -> Result<()> {
         Command::Daemon { action } => daemon(action).await.map(|()| 0)?,
     };
     std::process::exit(code);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn waits_read_with_units_and_bare_numbers_are_minutes() {
+        assert_eq!(parse_wait("90s"), Ok(Duration::from_secs(90)));
+        assert_eq!(parse_wait("110m"), Ok(Duration::from_secs(110 * 60)));
+        assert_eq!(parse_wait("2h"), Ok(Duration::from_secs(7200)));
+        assert_eq!(parse_wait("30"), Ok(Duration::from_secs(1800)));
+        assert!(parse_wait("2d").is_err());
+        assert!(parse_wait("soon").is_err());
+    }
+
+    #[test]
+    fn zero_waits_for_ever() {
+        assert_eq!(max_wait(Some(Duration::ZERO)), None);
+        assert_eq!(
+            max_wait(Some(Duration::from_secs(5))),
+            Some(Duration::from_secs(5))
+        );
+    }
 }

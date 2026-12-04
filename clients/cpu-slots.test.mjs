@@ -107,6 +107,21 @@ test("a waiter hears who it's waiting for, in the shape callers expect", async (
   await until("the release", (p) => p.used === 0);
 });
 
+test("a holder hears when others wait, and when they stop", async () => {
+  const heard = [];
+  const holder = await broker.acquire(3, "long run", { onContention: (c) => heard.push(c) });
+  assert.equal(holder.contended, null);
+  const waiting = broker.acquire(1, "behind it");
+  await until("the queue", (p) => p.waiters.length === 1);
+  for (let i = 0; i < 100 && !holder.contended; i++) await sleep(20);
+  assert.equal(holder.contended.waiting, 1);
+  assert.equal(typeof holder.contended.oldestSince, "number");
+  holder();
+  (await waiting)();
+  await until("the release", (p) => p.used === 0);
+  assert.ok(heard.some((c) => c?.waiting === 1), JSON.stringify(heard));
+});
+
 test("an oversized claim is clamped", async () => {
   const release = await broker.acquire(99, "huge");
   assert.equal(status().used, 3);

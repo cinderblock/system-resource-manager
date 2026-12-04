@@ -62,6 +62,8 @@ pub enum Response {
         waited_ms: u64,
         granted_at: Millis,
     },
+    /// To a holder that asked, whenever the queue behind it changes.
+    Contention(Contention),
     Snapshot {
         fleet: Box<Fleet>,
     },
@@ -125,6 +127,7 @@ mod tests {
                 session: None,
                 low: false,
                 queued_since: None,
+                contention: false,
             },
             requested_at: 5,
             granted_at: 6,

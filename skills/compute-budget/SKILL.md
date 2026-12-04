@@ -33,6 +33,14 @@ moment. If the daemon can't be reached, commands warn and run anyway.
 it's waiting for and who holds the slots. Nothing is ever lost to
 contention, and nothing stalls silently.
 
+**A place in line survives a kill.** If a queued command is killed (a
+harness time limit, a Ctrl-C), running the same command again from the
+same directory with the same label within 15 minutes takes its old place
+back. In an agent session, `srmctl run` gives up after 110 minutes in line,
+before the harness's 2-hour limit kills it, and exits **75**: that means
+"still queued, nothing ran", so run the same command again.
+`--max-wait <minutes>` changes the limit; `0` waits for ever.
+
 ## Using it
 
 Wrap the command:
@@ -80,6 +88,14 @@ try { /* … */ } finally { release(); }
 `svdsa.org` does it this way — `tests/compute-budget.ts`, wired in as
 Playwright's `globalSetup`, claiming one slot per worker. Copy that file
 as the template for other repos.
+
+**Long work leases per unit.** Anything that runs for more than about 30
+minutes and has natural pause points (benchmark samples, test files, build
+targets) acquires per unit rather than holding slots for the whole run.
+At each pause, check `release.contended` (or pass `onContention` to
+`acquire`): when it isn't `null`, others are waiting, so release and
+acquire again. The queue is first come, first served, so they go first,
+and the same label gets your place back.
 
 ## How many slots
 
@@ -143,5 +159,9 @@ back where it started.
   cost onto them.
 - **Don't bypass the broker for "just this once".** It only works if
   everything heavy goes through it, and `status` will show that you didn't.
+  A hook stops commands that look heavy (`cargo test`, `bun test`,
+  `playwright test`, …) when they run outside it: wrap them in
+  `srmctl run`. If one really is small (an incremental build of one crate,
+  a single test), add `# srm: small` to the command.
 - **Don't treat a failure under load as a real failure.** Re-run it
   alone before believing it, and say which you did when reporting.

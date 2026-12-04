@@ -1,4 +1,4 @@
-# Build and install to ~/.srm/bin, plus the two files that live under ~/.claude.
+# Build and install to ~/.srm/bin, plus the three files that live under ~/.claude.
 #
 # Safe to run while the broker is in use. Windows won't overwrite a running executable
 # but will rename one, so the old daemon moves aside and keeps serving until it's told
@@ -20,6 +20,8 @@ $claude = Join-Path $HOME '.claude'
 $legacy = Join-Path $srm 'legacy'
 $broker = Join-Path $claude 'bin\cpu-slots.mjs'
 $skill = Join-Path $claude 'skills\compute-budget\SKILL.md'
+# Registered in ~/.claude/settings.json, which is the user's own config, not this script's.
+$hook = Join-Path $claude 'hooks\compute-budget-hook.mjs'
 
 function Budgeted([string[]] $Command) {
     # The installed broker, whichever generation that is. This repo's copy would find no
@@ -79,9 +81,28 @@ foreach ($file in $broker, $skill) {
     $backup = Join-Path $legacy (Split-Path $file -Leaf)
     if ((Test-Path $file) -and -not (Test-Path $backup)) { Copy-Item $file $backup }
 }
-New-Item -ItemType Directory -Force (Split-Path $broker), (Split-Path $skill) | Out-Null
+New-Item -ItemType Directory -Force (Split-Path $broker), (Split-Path $skill), (Split-Path $hook) | Out-Null
 Copy-Item (Join-Path $repo 'clients\cpu-slots.mjs') $broker
+Copy-Item (Join-Path $repo 'clients\compute-budget-hook.mjs') $hook
 Copy-Item (Join-Path $repo 'skills\compute-budget\SKILL.md') $skill
+
+# Clients start the daemon through this task (`DAEMON_TASK` in crates/proto/src/client.rs),
+# so it runs outside the job an agent session puts its commands in, which kills everything
+# inside when the session's host exits.
+$user = "$env:USERDOMAIN\$env:USERNAME"
+$task = @{
+    TaskPath    = '\srm\'
+    TaskName    = 'srmd'
+    Description = 'System resource manager daemon. Clients start it when they find it missing.'
+    Action      = New-ScheduledTaskAction -Execute (Join-Path $bin 'srmd.exe') -WorkingDirectory $srm
+    Trigger     = New-ScheduledTaskTrigger -AtLogOn -User $user
+    Principal   = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited
+    # No time limit (the default stops it after 3 days), normal priority (the default is
+    # below normal), and a second start while one runs is a no-op.
+    Settings    = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -Priority 5 `
+        -MultipleInstances IgnoreNew -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
+}
+Register-ScheduledTask @task -Force | Out-Null
 
 $ctl = Join-Path $bin 'srmctl.exe'
 & $ctl daemon stop | Out-Null

@@ -16,9 +16,46 @@
 //!   running work drains, and it gets in.
 //!
 //! So a request's wait is bounded by the longest job running when its grace ends.
+//!
+//! ## A place in line outlives its waiter
+//!
+//! Agent harnesses kill a command that runs too long, and a queued command is one that
+//! runs long through no fault of its own. Rerunning it used to mean the back of the
+//! line, so a long queue could keep a waiter out for good. When a waiter leaves, its
+//! place is kept for `PARK_MS` under its ticket: the same pool, session, directory and
+//! label, which is what running the same command again gives. A request with that ticket
+//! takes the place back.
 
-use srm_proto::{Lease, LeaseId, LeaseRequest, Millis, Pool};
+use srm_proto::{Contention, Lease, LeaseId, LeaseRequest, Millis, Pool};
 use std::collections::{BTreeMap, HashMap, VecDeque};
+
+/// How long a waiter's place is kept after it leaves the queue.
+pub const PARK_MS: Millis = 15 * 60 * 1000;
+
+/// What makes a rerun the same request.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct Ticket {
+    pool: String,
+    session: Option<String>,
+    cwd: Option<String>,
+    label: String,
+}
+
+impl Ticket {
+    fn of(lease: &Lease) -> Self {
+        Self {
+            pool: lease.pool.clone(),
+            session: lease.session.clone(),
+            cwd: lease.cwd.clone(),
+            label: lease.label.clone(),
+        }
+    }
+}
+
+struct Parked {
+    requested_at: Millis,
+    until: Millis,
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Grant {
@@ -67,6 +104,8 @@ pub struct Broker {
     index: HashMap<LeaseId, String>,
     next_id: LeaseId,
     grace_ms: Millis,
+    /// Places in line whose waiters left.
+    parked: HashMap<Ticket, Parked>,
 }
 
 impl Broker {
@@ -88,6 +127,7 @@ impl Broker {
             index: HashMap::new(),
             next_id: 1,
             grace_ms,
+            parked: HashMap::new(),
         }
     }
 
@@ -109,7 +149,19 @@ impl Broker {
         self.next_id += 1;
         let amount = request.amount.clamp(1, pool.capacity);
         let capacity = pool.capacity;
-        let requested_at = request.queued_since.map_or(now, |since| since.min(now));
+        self.parked.retain(|_, parked| parked.until >= now);
+        let ticket = Ticket {
+            pool: request.pool.clone(),
+            session: request.session.clone(),
+            cwd: request.cwd.clone(),
+            label: request.label.clone(),
+        };
+        let parked = self.parked.remove(&ticket).map(|p| p.requested_at);
+        // Never later than now: a client's clock may be ahead of ours.
+        let requested_at = [request.queued_since, parked]
+            .into_iter()
+            .flatten()
+            .fold(now, Millis::min);
         self.index.insert(id, request.pool.clone());
         // Oldest first. A rejoining waiter goes back where it was, not to the back.
         let at = pool
@@ -197,7 +249,8 @@ impl Broker {
         })
     }
 
-    /// End a lease, queued or held, and return it with whoever that let in.
+    /// End a lease, queued or held, and return it with whoever that let in. A waiter's
+    /// place is parked under its ticket.
     pub fn release(&mut self, id: LeaseId, now: Millis) -> (Option<Lease>, Vec<Grant>) {
         let Some(name) = self.index.remove(&id) else {
             return (None, Vec::new());
@@ -209,7 +262,16 @@ impl Broker {
         let lease = if let Some(i) = pool.holders.iter().position(|l| l.id == id) {
             Some(pool.holders.remove(i))
         } else if let Some(i) = pool.queue.iter().position(|l| l.id == id) {
-            pool.queue.remove(i)
+            let waiter = pool.queue.remove(i);
+            if let Some(waiter) = &waiter {
+                let parked = self.parked.entry(Ticket::of(waiter)).or_insert(Parked {
+                    requested_at: waiter.requested_at,
+                    until: 0,
+                });
+                parked.requested_at = parked.requested_at.min(waiter.requested_at);
+                parked.until = now + PARK_MS;
+            }
+            waiter
         } else {
             None
         };
@@ -259,6 +321,17 @@ impl Broker {
 
     pub fn is_idle(&self) -> bool {
         self.index.is_empty()
+    }
+
+    /// Who waits in each pool, for its holders.
+    pub fn contention(&self) -> impl Iterator<Item = (&str, Contention)> {
+        self.pools.iter().map(|(name, p)| {
+            let contention = Contention {
+                waiting: p.queue.len() as u32,
+                oldest_since: p.queue.iter().map(|w| w.requested_at).min(),
+            };
+            (name.as_str(), contention)
+        })
     }
 
     pub fn snapshot(&self) -> Vec<Pool> {
@@ -324,6 +397,7 @@ mod tests {
                 session: None,
                 low: false,
                 queued_since: None,
+                contention: false,
             },
             None,
             at,
@@ -452,6 +526,7 @@ mod tests {
                 session: None,
                 low: false,
                 queued_since: Some(since),
+                contention: false,
             },
             None,
             at,
@@ -499,6 +574,91 @@ mod tests {
         assert_eq!(waiters[1].requested_at, 2_000);
     }
 
+    fn ask_as(b: &mut Broker, label: &str, amount: u32, at: Millis) -> Outcome {
+        b.request(
+            LeaseRequest {
+                pool: "cpu".into(),
+                amount,
+                label: label.into(),
+                pid: 1,
+                cwd: Some("/repo".into()),
+                session: Some("s".into()),
+                low: false,
+                queued_since: None,
+                contention: false,
+            },
+            None,
+            at,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_waiter_killed_in_line_gets_its_place_back_when_rerun() {
+        let mut b = broker(1);
+        let holder = id(&ask_as(&mut b, "build", 1, 0));
+        let killed = id(&ask_as(&mut b, "tests", 1, 1_000));
+        let newer = id(&ask_as(&mut b, "lint", 1, 2_000));
+        b.release(killed, 3_000);
+        // The same command, run again a minute later: a new process, so no `queued_since`.
+        let rerun = ask_as(&mut b, "tests", 1, 63_000);
+        match &rerun {
+            Outcome::Queued(q) => assert_eq!(q.position, 1),
+            other => panic!("{other:?}"),
+        }
+        let (_, grants) = b.release(holder, 70_000);
+        assert_eq!(grants[0].lease, id(&rerun));
+        assert_eq!(grants[0].waited_ms, 69_000);
+        assert!(b.snapshot()[0].waiters.iter().any(|w| w.id == newer));
+    }
+
+    #[test]
+    fn a_parked_place_is_used_once() {
+        let mut b = broker(1);
+        ask_as(&mut b, "build", 1, 0);
+        let killed = id(&ask_as(&mut b, "tests", 1, 1_000));
+        b.release(killed, 2_000);
+        ask_as(&mut b, "tests", 1, 3_000);
+        ask_as(&mut b, "tests", 1, 4_000);
+        let waiters = &b.snapshot()[0].waiters;
+        assert_eq!(waiters[0].requested_at, 1_000);
+        assert_eq!(waiters[1].requested_at, 4_000);
+    }
+
+    #[test]
+    fn a_parked_place_expires() {
+        let mut b = broker(1);
+        ask_as(&mut b, "build", 1, 0);
+        let killed = id(&ask_as(&mut b, "tests", 1, 1_000));
+        b.release(killed, 2_000);
+        ask_as(&mut b, "tests", 1, 2_001 + PARK_MS);
+        assert_eq!(b.snapshot()[0].waiters[0].requested_at, 2_001 + PARK_MS);
+    }
+
+    #[test]
+    fn a_finished_holder_parks_nothing() {
+        let mut b = broker(1);
+        let done = id(&ask_as(&mut b, "tests", 1, 0));
+        b.release(done, 1_000);
+        ask_as(&mut b, "build", 1, 2_000);
+        let again = ask_as(&mut b, "tests", 1, 3_000);
+        assert_eq!(b.snapshot()[0].waiters[0].requested_at, 3_000);
+        assert!(!granted(&again));
+    }
+
+    #[test]
+    fn holders_hear_who_waits_and_since_when() {
+        let mut b = broker(1);
+        ask(&mut b, 1, 0);
+        let quiet = || Contention::default();
+        assert_eq!(b.contention().next().unwrap().1, quiet());
+        ask(&mut b, 1, 5_000);
+        ask(&mut b, 1, 7_000);
+        let (pool, c) = b.contention().next().unwrap();
+        assert_eq!(pool, "cpu");
+        assert_eq!((c.waiting, c.oldest_since), (2, Some(5_000)));
+    }
+
     #[test]
     fn releasing_twice_is_harmless() {
         let mut b = broker(1);
@@ -520,6 +680,7 @@ mod tests {
             session: None,
             low: false,
             queued_since: None,
+            contention: false,
         };
         b.adopt(request, None, 0, 0).unwrap();
         let pool = &b.snapshot()[0];
@@ -547,6 +708,7 @@ mod tests {
                 session: None,
                 low: false,
                 queued_since: None,
+                contention: false,
             },
             None,
             0,
@@ -566,6 +728,7 @@ mod tests {
             session: None,
             low: false,
             queued_since: None,
+            contention: false,
         };
         assert!(b.request(request, None, 0).is_err());
     }
@@ -594,6 +757,7 @@ mod tests {
             session: None,
             low: false,
             queued_since: None,
+            contention: false,
         };
         let lease = id(&b.request(request, None, 0).unwrap());
         let only_cpu = BTreeMap::from([("cpu".to_string(), 1)]);

@@ -4,7 +4,7 @@ use crate::broker::Grant;
 use crate::state::{Claim, Shared};
 use srm_proto::config::Config;
 use srm_proto::wire::{write_message, Request, Response};
-use srm_proto::{Fleet, LeaseId};
+use srm_proto::{Contention, Fleet, LeaseId};
 use std::future::pending;
 use std::sync::Arc;
 use tokio::io::{split, AsyncBufReadExt, AsyncRead, AsyncWrite, BufReader};
@@ -33,6 +33,38 @@ async fn next_grant(waiting: &mut Option<oneshot::Receiver<Grant>>) -> Option<Gr
     }
 }
 
+async fn next_contention(notices: &mut Option<watch::Receiver<Contention>>) -> Contention {
+    match notices {
+        Some(receiver) => match receiver.changed().await {
+            Ok(()) => *receiver.borrow_and_update(),
+            Err(_) => {
+                *notices = None;
+                pending().await
+            }
+        },
+        None => pending().await,
+    }
+}
+
+/// What a connection has asked for, beyond its lease.
+#[derive(Default)]
+struct Session {
+    lease: Option<LeaseId>,
+    waiting: Option<oneshot::Receiver<Grant>>,
+    subscription: Option<watch::Receiver<Arc<Fleet>>>,
+    /// The pool to hear contention in once the lease is held, if the client asked.
+    wants_contention: Option<String>,
+    notices: Option<watch::Receiver<Contention>>,
+}
+
+impl Session {
+    fn held(&mut self, shared: &Shared) {
+        if let Some(pool) = self.wants_contention.take() {
+            self.notices = Some(shared.contention(&pool));
+        }
+    }
+}
+
 async fn next_snapshot(
     subscription: &mut Option<watch::Receiver<Arc<Fleet>>>,
 ) -> Option<Arc<Fleet>> {
@@ -52,9 +84,7 @@ where
 {
     let (reader, mut writer) = split(stream);
     let mut lines = BufReader::new(reader).lines();
-    let mut lease: Option<LeaseId> = None;
-    let mut waiting = None;
-    let mut subscription = None;
+    let mut session = Session::default();
 
     loop {
         let response = tokio::select! {
@@ -73,16 +103,20 @@ where
                         continue;
                     }
                 };
-                match handle(request, &shared, &mut lease, &mut waiting, &mut subscription).await {
+                match handle(request, &shared, &mut session).await {
                     Some(response) => response,
                     None => continue,
                 }
             }
-            grant = next_grant(&mut waiting) => match grant {
-                Some(grant) => granted(grant),
+            grant = next_grant(&mut session.waiting) => match grant {
+                Some(grant) => {
+                    session.held(&shared);
+                    granted(grant)
+                }
                 None => continue,
             },
-            fleet = next_snapshot(&mut subscription) => match fleet {
+            contention = next_contention(&mut session.notices) => Response::Contention(contention),
+            fleet = next_snapshot(&mut session.subscription) => match fleet {
                 Some(fleet) => Response::Snapshot { fleet: Box::new((*fleet).clone()) },
                 None => break,
             },
@@ -92,63 +126,68 @@ where
         }
     }
 
-    if let Some(lease) = lease {
+    if let Some(lease) = session.lease {
         shared.finish(lease);
     }
 }
 
-async fn handle(
-    request: Request,
-    shared: &Arc<Shared>,
-    lease: &mut Option<LeaseId>,
-    waiting: &mut Option<oneshot::Receiver<Grant>>,
-    subscription: &mut Option<watch::Receiver<Arc<Fleet>>>,
-) -> Option<Response> {
+async fn handle(request: Request, shared: &Arc<Shared>, session: &mut Session) -> Option<Response> {
     const ONE_LEASE: &str = "a connection holds one lease; open another";
     Some(match request {
-        Request::Acquire(_) | Request::Adopt { .. } if lease.is_some() => Response::Error {
+        Request::Acquire(_) | Request::Adopt { .. } if session.lease.is_some() => Response::Error {
             message: ONE_LEASE.into(),
         },
-        Request::Acquire(request) => match shared.acquire(request) {
-            Err(message) => Response::Error { message },
-            Ok(Claim::Granted(grant)) => {
-                *lease = Some(grant.lease);
-                granted(grant)
-            }
-            Ok(Claim::Queued {
-                lease: id,
-                amount,
-                position,
-                free,
-                capacity,
-                holders,
-                grant,
-            }) => {
-                *lease = Some(id);
-                *waiting = Some(grant);
-                Response::Queued {
+        Request::Acquire(request) => {
+            let pool = request.contention.then(|| request.pool.clone());
+            match shared.acquire(request) {
+                Err(message) => Response::Error { message },
+                Ok(Claim::Granted(grant)) => {
+                    session.lease = Some(grant.lease);
+                    session.wants_contention = pool;
+                    session.held(shared);
+                    granted(grant)
+                }
+                Ok(Claim::Queued {
                     lease: id,
                     amount,
                     position,
                     free,
                     capacity,
                     holders,
+                    grant,
+                }) => {
+                    session.lease = Some(id);
+                    session.waiting = Some(grant);
+                    session.wants_contention = pool;
+                    Response::Queued {
+                        lease: id,
+                        amount,
+                        position,
+                        free,
+                        capacity,
+                        holders,
+                    }
                 }
             }
-        },
+        }
         Request::Adopt {
             request,
             requested_at,
             granted_at,
-        } => match shared.adopt(request, requested_at, granted_at) {
-            Err(message) => Response::Error { message },
-            Ok(grant) => {
-                *lease = Some(grant.lease);
-                granted(grant)
+        } => {
+            let pool = request.contention.then(|| request.pool.clone());
+            match shared.adopt(request, requested_at, granted_at) {
+                Err(message) => Response::Error { message },
+                Ok(grant) => {
+                    session.lease = Some(grant.lease);
+                    session.wants_contention = pool;
+                    session.held(shared);
+                    granted(grant)
+                }
             }
-        },
+        }
         Request::Report { pids, cpu_seconds } => {
-            if let Some(lease) = *lease {
+            if let Some(lease) = session.lease {
                 shared.report(lease, pids, cpu_seconds);
             }
             return None;
@@ -159,7 +198,7 @@ async fn handle(
         Request::Subscribe => {
             let mut receiver = shared.fleet.subscribe();
             receiver.mark_changed();
-            *subscription = Some(receiver);
+            session.subscription = Some(receiver);
             shared.activity.notify_one();
             shared.watcher_arrived.notify_waiters();
             return None;
