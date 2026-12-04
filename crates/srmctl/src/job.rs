@@ -9,10 +9,15 @@
 //! - Its CPU total includes processes that have exited. A build's short-lived
 //!   compilers are most of its work, and a sampler misses them.
 //!
+//! The wrapper joins the job itself before starting the child, so the child is born
+//! inside it: nothing it starts in its first milliseconds escapes, and there is no moment
+//! when it exists outside the job. (Starting it suspended and adding it afterwards left
+//! that moment open: a wrapper killed inside it left the child frozen for ever, holding
+//! every handle it inherited.)
+//!
 //! Once the child is running the job isn't kill-on-close. Build tools leave servers
 //! behind on purpose (`sccache`, `mspdbsrv`), and ending the wrapper shouldn't end those.
-//! It is until then: the child starts suspended, and a wrapper killed before resuming it
-//! would leave a process frozen forever, holding every handle it inherited.
+//! It is until then, so a wrapper killed while starting the child takes the child with it.
 
 use std::process::ExitStatus;
 use tokio::process::{Child, Command};
@@ -27,20 +32,17 @@ mod imp {
     use super::*;
     use std::mem::{size_of, zeroed};
     use std::ptr::{null, null_mut};
-    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
-    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
-        CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD, THREADENTRY32,
-    };
+    use windows_sys::Win32::Foundation::HANDLE;
     use windows_sys::Win32::System::JobObjects::*;
-    use windows_sys::Win32::System::Threading::{
-        OpenThread, ResumeThread, BELOW_NORMAL_PRIORITY_CLASS, CREATE_SUSPENDED,
-        THREAD_SUSPEND_RESUME,
-    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, BELOW_NORMAL_PRIORITY_CLASS};
 
     /// More than any build has running at once. A list that doesn't fit is reported
     /// truncated rather than failed: accounting is still useful without the last few.
     const MAX_LISTED: usize = 4096;
 
+    /// Never closed: this process is in the job, and while the job is kill-on-close,
+    /// closing its last handle would end this process too. The handle goes when the
+    /// process does, and one `srmctl` runs one job.
     pub struct Job {
         handle: HANDLE,
     }
@@ -49,13 +51,6 @@ mod imp {
     // on it here are safe from any thread.
     unsafe impl Send for Job {}
     unsafe impl Sync for Job {}
-
-    impl Drop for Job {
-        fn drop(&mut self) {
-            // SAFETY: owned by this struct and closed only here.
-            unsafe { CloseHandle(self.handle) };
-        }
-    }
 
     /// Replaces every limit, so it states all of them.
     fn set_limits(job: &Job, low: bool, kill_on_close: bool) -> std::io::Result<()> {
@@ -96,45 +91,6 @@ mod imp {
         let job = Job { handle };
         set_limits(&job, low, true)?;
         Ok(job)
-    }
-
-    /// Resume a process created suspended. `std` keeps the thread handle to itself,
-    /// so find the thread by its owner.
-    fn resume(pid: u32) -> std::io::Result<()> {
-        // SAFETY: a thread snapshot takes no process argument; the handle is checked
-        // and closed below.
-        let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
-        if snapshot == INVALID_HANDLE_VALUE {
-            return Err(std::io::Error::last_os_error());
-        }
-        // SAFETY: plain data; `dwSize` is set as the API requires.
-        let mut entry: THREADENTRY32 = unsafe { zeroed() };
-        entry.dwSize = size_of::<THREADENTRY32>() as u32;
-        let mut resumed = 0;
-        // SAFETY: `entry` is valid and sized; iteration stops when the API says so.
-        let mut more = unsafe { Thread32First(snapshot, &mut entry) } != 0;
-        while more {
-            if entry.th32OwnerProcessID == pid {
-                // SAFETY: the handle is checked, used once, and closed.
-                unsafe {
-                    let thread = OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32ThreadID);
-                    if !thread.is_null() {
-                        if ResumeThread(thread) != u32::MAX {
-                            resumed += 1;
-                        }
-                        CloseHandle(thread);
-                    }
-                }
-            }
-            // SAFETY: as above.
-            more = unsafe { Thread32Next(snapshot, &mut entry) } != 0;
-        }
-        // SAFETY: from CreateToolhelp32Snapshot and not used again.
-        unsafe { CloseHandle(snapshot) };
-        if resumed == 0 {
-            return Err(std::io::Error::other("found no thread to resume"));
-        }
-        Ok(())
     }
 
     impl Job {
@@ -188,39 +144,31 @@ mod imp {
 
     pub fn spawn(command: &mut Command, low: bool) -> std::io::Result<(Child, Option<Job>)> {
         let job = match create(low) {
-            Ok(job) => Some(job),
+            Ok(job) => job,
             Err(e) => {
                 eprintln!("srmctl: no job object ({e}); running without exact accounting");
-                None
+                return command.spawn().map(|child| (child, None));
             }
         };
-        if job.is_none() {
+
+        // SAFETY: the job handle is live and owned above, and the pseudo-handle for this
+        // process needs no closing.
+        let joined = unsafe { AssignProcessToJobObject(job.handle, GetCurrentProcess()) };
+        if joined == 0 {
+            eprintln!(
+                "srmctl: couldn't join job ({}); running without exact accounting",
+                std::io::Error::last_os_error()
+            );
             return command.spawn().map(|child| (child, None));
         }
 
-        command.creation_flags(CREATE_SUSPENDED);
-        let child = command.spawn()?;
-        let pid = child.id().unwrap_or(0);
-        let job = job.filter(|job| {
-            let process = child.raw_handle().unwrap_or(null_mut());
-            // SAFETY: both handles are live: the job is owned above, and the process
-            // can't have exited because it hasn't started.
-            let ok = unsafe { AssignProcessToJobObject(job.handle, process) };
-            if ok == 0 {
-                eprintln!(
-                    "srmctl: couldn't join job ({}); running without exact accounting",
-                    std::io::Error::last_os_error()
-                );
-            }
-            ok != 0
-        });
-        resume(pid)?;
-        if let Some(job) = &job {
-            if let Err(e) = set_limits(job, low, false) {
-                eprintln!("srmctl: anything left running will end with this command ({e})");
-            }
+        let child = command.spawn();
+        // Whether or not it started: this process stays in the job, and must not end with
+        // whatever the command leaves behind.
+        if let Err(e) = set_limits(&job, low, false) {
+            eprintln!("srmctl: anything left running will end with this command ({e})");
         }
-        Ok((child, job))
+        Ok((child?, Some(job)))
     }
 }
 
