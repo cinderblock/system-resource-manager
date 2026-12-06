@@ -141,9 +141,20 @@ impl Shared {
         let claim = match outcome {
             Outcome::Granted(grant) => {
                 state.tracks.insert(grant.lease, Track::default());
+                log_grant(&mut state, &grant, "granted");
                 Claim::Granted(grant)
             }
             Outcome::Queued(q) => {
+                if let Some(lease) = state.broker.lease_mut(q.lease) {
+                    tracing::info!(
+                        pool = lease.pool,
+                        label = lease.label,
+                        amount = lease.amount,
+                        pid = lease.pid,
+                        position = q.position,
+                        "queued"
+                    );
+                }
                 let (send, grant) = oneshot::channel();
                 state.pending.insert(q.lease, send);
                 Claim::Queued {
@@ -175,6 +186,7 @@ impl Shared {
             .broker
             .adopt(request, repo, requested_at, granted_at)?;
         state.tracks.insert(grant.lease, Track::default());
+        log_grant(&mut state, &grant, "adopted");
         state.publish_contention();
         drop(state);
         self.touched();
@@ -226,6 +238,9 @@ impl Shared {
             };
             (finished, usage)
         };
+        if let Some(lease) = &finished {
+            log_end(lease, &usage, now);
+        }
         self.touched();
         if let Some(lease) = finished {
             let shared = self.clone();
@@ -364,9 +379,48 @@ impl Shared {
     }
 }
 
+/// One line per grant, so who held what, and who waited how long, can be read back
+/// from the log after the fact.
+fn log_grant(state: &mut State, grant: &Grant, how: &str) {
+    if let Some(lease) = state.broker.lease_mut(grant.lease) {
+        tracing::info!(
+            pool = lease.pool,
+            label = lease.label,
+            amount = grant.amount,
+            pid = lease.pid,
+            waited_s = grant.waited_ms / 1000,
+            "{how}"
+        );
+    }
+}
+
+/// The matching line when a lease ends, or a waiter leaves the queue.
+fn log_end(lease: &Lease, usage: &Usage, now: Millis) {
+    match lease.granted_at {
+        Some(granted_at) => tracing::info!(
+            pool = lease.pool,
+            label = lease.label,
+            amount = lease.amount,
+            pid = lease.pid,
+            held_s = now.saturating_sub(granted_at) / 1000,
+            cpu_s = format!("{:.1}", usage.cpu_seconds),
+            "released"
+        ),
+        None => tracing::info!(
+            pool = lease.pool,
+            label = lease.label,
+            amount = lease.amount,
+            pid = lease.pid,
+            waited_s = now.saturating_sub(lease.requested_at) / 1000,
+            "left the queue"
+        ),
+    }
+}
+
 fn deliver(state: &mut State, grants: Vec<Grant>) {
     for grant in grants {
         state.tracks.insert(grant.lease, Track::default());
+        log_grant(state, &grant, "granted");
         if let Some(waiting) = state.pending.remove(&grant.lease) {
             // A closed receiver means the client just left, and its own cleanup is
             // about to release this.

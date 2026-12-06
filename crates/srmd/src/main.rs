@@ -158,6 +158,12 @@ async fn main() -> Result<()> {
     // Before anything that can fail: a daemon is started detached, so this log is the
     // only place a failure can be seen.
     init_logging(&home)?;
+    // Windowless, so a panic's message would otherwise go nowhere and a crash would look
+    // like the daemon simply vanished.
+    std::panic::set_hook(Box::new(|info| {
+        let backtrace = std::backtrace::Backtrace::force_capture();
+        tracing::error!("panic: {info}\n{backtrace}");
+    }));
 
     // The launcher clients start (see `srm_proto::client`): start the real daemon and get
     // out of the way, so it has no living parent for a process-tree kill to follow.
