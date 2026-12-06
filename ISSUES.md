@@ -50,3 +50,8 @@ every run, and pass on Windows:
 
 So on Linux `srmd` doesn't attribute a lease's child processes to it, which matters for the servers'
 history and the "using N cores" display. CI skips both tests on Linux until it's fixed.
+
+Update 2026-12-06: after the sampler started counting a process from the first sample that sees it,
+CI run 47712608052 measured the same 2 s as `0.5286359881223149`, and the `node` check still fails.
+Better, not fixed. On Windows `srmctl run` reports exact totals from its job object, while on Linux
+nothing reports them, so the daemon has only its samples to go on.
