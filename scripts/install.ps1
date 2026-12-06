@@ -84,6 +84,7 @@ foreach ($file in $broker, $skill) {
 New-Item -ItemType Directory -Force (Split-Path $broker), (Split-Path $skill), (Split-Path $hook) | Out-Null
 Copy-Item (Join-Path $repo 'clients\cpu-slots.mjs') $broker
 Copy-Item (Join-Path $repo 'clients\compute-budget-hook.mjs') $hook
+# Only SKILL.md: a `local.md` beside it holds the machine's own notes and is never touched.
 Copy-Item (Join-Path $repo 'skills\compute-budget\SKILL.md') $skill
 
 # Clients start the daemon through this task (`DAEMON_TASK` in crates/proto/src/client.rs),

@@ -26,15 +26,6 @@ and `srm-tray` writes no log, so its next exit would be just as blank.
 (`srmd` died the same way, several times. That was a process-tree kill of the agent command that
 had started it, and is fixed by starting it through `srmd --detach`.)
 
-## `install.ps1` would roll back the installed skill
-
-The installed `~/.claude/skills/compute-budget/SKILL.md` has been edited in place since the last
-install (per-machine budgets, a "Heavy work can leave this machine" section), and the repo's
-`skills/compute-budget/SKILL.md` hasn't. `install.ps1` copies the repo's copy over it, so the
-next install loses those edits. The installed version names real machines, which this public
-repo leaves out, so the two can't simply be made the same. Seen 2026-11-27; installed by hand
-that day without the skill.
-
 ## Nothing starts the tray app for you
 
 `scripts/install.ps1` copies `srm-tray.exe` but doesn't start it, there's no Start Menu entry,

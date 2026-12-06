@@ -4,8 +4,12 @@ description: |-
   Anytime you have a large compute intensive task, like compiling a large project from scratch (not incremental), or running a large browser test suite, or other intensive task.
 ---
 This is a working computer, not a build farm — several Claude
-sessions, several projects and a person share six physical cores, and
+sessions, several projects and a person share its cores, and
 nothing else stops two test suites from starting at once and overloading the system
+
+If `local.md` sits beside this file, read it too: it holds this machine's
+numbers and anything else particular to it. This file is installed from the
+system-resource-manager repo and overwritten on each install; `local.md` is not.
 
 Overloading it is not acceptable, and not only because it makes the
 machine unusable: contention makes RESULTS WRONG. Under load an
@@ -21,7 +25,7 @@ their turn instead of piling on.
 |---|---|
 | CLI | `~/.srm/bin/srmctl` |
 | Importable API | `~/.claude/bin/cpu-slots.mjs` |
-| Budget | `~/.srm/config.toml` → `[resources.cpu] capacity = 4` |
+| Budget | `~/.srm/config.toml` → `[resources.cpu] capacity` (default: physical cores − 2) |
 | Daemon log | `~/.srm/srmd.log` |
 | Source | `~/git/Personal Projects/system-resource-manager` |
 
