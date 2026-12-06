@@ -340,6 +340,7 @@ fn a_run_that_gives_up_in_line_gets_its_place_back_when_run_again() {
     ]);
     assert_eq!(gave_up.status.code(), Some(75), "{gave_up:?}");
     let said = String::from_utf8_lossy(&gave_up.stderr);
+    assert!(said.contains("kills this; nothing ran"), "{said}");
     assert!(said.contains("Run the same command again"), "{said}");
 
     let mut newer = env.start(&["run", "--label", "lint", "--", "node", "-e", ""]);
@@ -354,6 +355,25 @@ fn a_run_that_gives_up_in_line_gets_its_place_back_when_run_again() {
     holder.wait().unwrap();
     assert!(rerun.wait().unwrap().success());
     assert!(newer.wait().unwrap().success());
+}
+
+#[test]
+fn a_long_wait_passes_on_the_machines_advice() {
+    let config = format!(
+        "{}[hints]\nlong_wait = \"Try the build server.\"\nlong_wait_mins = 0\n",
+        capacity(1)
+    );
+    let env = Env::new(&config);
+    let mut holder = env.start(&["run", "--label", "holder", "--", "node", "-e", SLEEP]);
+    env.wait_for_pool("the holder", |p| p["used"] == 1);
+
+    let waited = env.run(&["run", "--max-wait", "2s", "--", "node", "-e", ""]);
+    assert_eq!(waited.status.code(), Some(75), "{waited:?}");
+    let said = String::from_utf8_lossy(&waited.stderr);
+    assert!(said.contains("Try the build server."), "{said}");
+
+    holder.kill().unwrap();
+    holder.wait().unwrap();
 }
 
 #[test]

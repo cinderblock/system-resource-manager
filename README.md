@@ -126,6 +126,12 @@ capacity = 1
 
 [broker]
 backfill_grace_secs = 30
+
+# Printed once by `srmctl run` when a wait reaches `long_wait_mins` (default 10). Nothing is
+# printed without it.
+[hints]
+long_wait = "Linux-safe? `rbuild` runs it on the build server instead."
+long_wait_mins = 10
 ```
 
 ## Multi-system

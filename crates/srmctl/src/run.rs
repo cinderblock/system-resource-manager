@@ -3,6 +3,7 @@
 use crate::job::{self, Job};
 use anyhow::Result;
 use srm_proto::client::Client;
+use srm_proto::config::Config;
 use srm_proto::wire::{Request, Response};
 use srm_proto::{now_ms, Lease, LeaseRequest, Millis};
 use std::sync::Arc;
@@ -53,6 +54,33 @@ fn describe_wait(amount: u32, pool: &str, free: u32, capacity: u32, holders: &[L
     text
 }
 
+/// Stops a task when dropped, so a timer can't outlive the wait it belongs to.
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// The machine's own advice for a long wait (`[hints] long_wait`), printed once when the
+/// wait reaches `long_wait_mins`.
+fn long_wait_hint() -> Option<AbortOnDrop> {
+    let config = match Config::load() {
+        Ok(config) => config,
+        Err(e) => {
+            eprintln!("srmctl: {e:#}");
+            return None;
+        }
+    };
+    let text = config.hints.long_wait?;
+    let after = Duration::from_secs(config.hints.long_wait_mins * 60);
+    Some(AbortOnDrop(tokio::spawn(async move {
+        tokio::time::sleep(after).await;
+        eprintln!("srmctl: still waiting after {}. {text}", describe(after));
+    })))
+}
+
 /// Wait for a lease, keeping our place in line across a daemon restart.
 ///
 /// Losing the connection while queued is not the same as having no broker. Treating it
@@ -64,6 +92,7 @@ async fn acquire(request: &LeaseRequest) -> Result<Held> {
         queued_since: Some(requested_at),
         ..request.clone()
     };
+    let _hint = long_wait_hint();
     let mut rejoining = false;
     loop {
         let mut client = Client::connect_or_spawn().await?;
@@ -236,7 +265,9 @@ pub async fn run(options: Options) -> Result<i32> {
             Ok(acquired) => acquired,
             Err(_) => {
                 eprintln!(
-                    "srmctl: still queued after {}, so giving up before a time limit kills                      this; nothing ran. Run the same command again within 15 minutes to keep                      this place in line.",
+                    "srmctl: still queued after {}, so giving up before a time limit kills \
+                     this; nothing ran. Run the same command again within 15 minutes to keep \
+                     this place in line.",
                     describe(limit)
                 );
                 return Ok(STILL_QUEUED);

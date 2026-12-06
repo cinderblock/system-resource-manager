@@ -57,6 +57,26 @@ pub struct Config {
     pub peers: Vec<PeerConfig>,
     #[serde(rename = "asset")]
     pub assets: Vec<AssetConfig>,
+    pub hints: HintsConfig,
+}
+
+/// Advice `srmctl` passes on. Machine-specific by nature (where else work can go), so it
+/// lives in the config rather than in the code.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct HintsConfig {
+    /// Printed once by `srmctl run` when a wait reaches `long_wait_mins`.
+    pub long_wait: Option<String>,
+    pub long_wait_mins: u64,
+}
+
+impl Default for HintsConfig {
+    fn default() -> Self {
+        Self {
+            long_wait: None,
+            long_wait_mins: 10,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -246,6 +266,15 @@ mod tests {
         assert_eq!(config.pools(6)["camera-warehouse"], 1);
         assert_eq!(config.peers.len(), 2);
         assert_eq!(config.assets[0].kind, AssetKind::Camera);
+    }
+
+    #[test]
+    fn hints_are_off_until_written() {
+        let config: Config = toml::from_str("").unwrap();
+        assert_eq!(config.hints.long_wait, None);
+        let config: Config = toml::from_str("[hints]\nlong_wait = \"Try elsewhere.\"").unwrap();
+        assert_eq!(config.hints.long_wait.as_deref(), Some("Try elsewhere."));
+        assert_eq!(config.hints.long_wait_mins, 10);
     }
 
     #[test]
