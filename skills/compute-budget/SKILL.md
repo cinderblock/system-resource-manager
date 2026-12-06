@@ -101,6 +101,14 @@ At each pause, check `release.contended` (or pass `onContention` to
 acquire again. The queue is first come, first served, so they go first,
 and the same label gets your place back.
 
+**Benchmarks that need a quiet machine** lease the whole pool
+(`acquire(budget(), label)`) for each sample, never for the whole run, so
+waiting work runs between samples. Judge "quiet" by the "outside the budget"
+figure in `srmctl status` (in `--json`: `system.cpu_percent / 100 *
+system.cores_logical` minus every holder's `usage.cores`), not by whole-machine
+CPU, which counts your own lease too. Grids that run for hours go to another
+machine if `local.md` names one, or overnight.
+
 ## How many slots
 
 Ask what the command actually spends, not what it could use.
