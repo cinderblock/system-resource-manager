@@ -12,6 +12,9 @@ use srm_proto::wire::{Request, Response};
 use srm_proto::{LeaseRequest, DEFAULT_POOL};
 use std::time::Duration;
 
+/// How long `daemon stop` waits for the daemon to be gone. It exits in milliseconds.
+const STOP_TIMEOUT: Duration = Duration::from_secs(10);
+
 #[derive(Parser)]
 #[command(
     version,
@@ -170,13 +173,24 @@ async fn daemon(action: DaemonAction) -> Result<()> {
             Client::connect_or_spawn().await?;
             println!("srmd is running at {}", config::endpoint());
         }
-        DaemonAction::Stop => match Client::connect().await {
-            Ok(mut client) => {
-                client.call(&Request::Shutdown).await?;
-                println!("srmd stopped");
+        DaemonAction::Stop => {
+            match Client::connect().await {
+                Ok(mut client) => {
+                    client.call(&Request::Shutdown).await?;
+                    // The reply comes before the daemon has gone, and a client connecting in
+                    // between reaches one on its way out and is cut off. This connection
+                    // closes only once the daemon has dropped its listener and exited.
+                    let closed = async { while let Ok(Some(_)) = client.recv().await {} };
+                    tokio::time::timeout(STOP_TIMEOUT, closed)
+                    .await
+                    .map_err(|_| {
+                        anyhow!("srmd said it would stop but is still running after {STOP_TIMEOUT:?}")
+                    })?;
+                    println!("srmd stopped");
+                }
+                Err(_) => println!("srmd wasn't running"),
             }
-            Err(_) => println!("srmd wasn't running"),
-        },
+        }
         DaemonAction::Reload => {
             call(&Request::Reload).await?;
             println!("config reloaded");
