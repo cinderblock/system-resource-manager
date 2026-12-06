@@ -6,6 +6,7 @@
 use srm_proto::{ProcessGroup, ProcessSummary, SystemStats};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::time::{Duration, Instant};
 use sysinfo::{
     CpuRefreshKind, MemoryRefreshKind, ProcessRefreshKind, ProcessesToUpdate, RefreshKind, System,
     UpdateKind,
@@ -74,8 +75,14 @@ pub struct Proc {
     pub started: u64,
 }
 
+/// Each process's total CPU milliseconds, keyed by pid and start time so a reused pid
+/// starts from nothing.
+type CpuTimes = HashMap<(u32, u64), u64>;
+
 pub struct Sampler {
     system: System,
+    /// When the last sample was read, and each process's CPU time then.
+    last: Option<(Instant, CpuTimes)>,
 }
 
 impl Sampler {
@@ -85,7 +92,7 @@ impl Sampler {
                 .with_cpu(CpuRefreshKind::nothing().with_usage())
                 .with_memory(MemoryRefreshKind::nothing().with_ram()),
         )?;
-        Ok(Self { system })
+        Ok(Self { system, last: None })
     }
 
     pub fn physical_cores() -> u32 {
@@ -117,11 +124,29 @@ impl Sampler {
             mem_total_bytes: self.system.total_memory(),
         };
 
+        // CPU comes from each process's total CPU time, not `cpu_usage()`: sysinfo
+        // reads 0 for a process's first two samples, so anything that lives under about
+        // four seconds (most `rustc`, `link` and test-worker processes) never counted.
+        let now = Instant::now();
+        let previous = self.last.take();
+        let logical = stats.cores_logical.max(1) as f32;
+        let mut times = CpuTimes::with_capacity(self.system.processes().len());
         let procs = self
             .system
             .processes()
             .values()
-            .map(|p| Proc {
+            .map(|p| {
+                let key = (p.pid().as_u32(), p.start_time());
+                let total_ms = p.accumulated_cpu_time();
+                times.insert(key, total_ms);
+                let cores = previous.as_ref().map_or(0.0, |(at, before)| {
+                    // New since the last sample: everything it has spent, it spent since.
+                    let before_ms = before.get(&key).copied().unwrap_or(0);
+                    cores_between(before_ms, total_ms, now - *at, logical)
+                });
+                (p, cores)
+            })
+            .map(|(p, cores)| Proc {
                 pid: p.pid().as_u32(),
                 parent: p.parent().map(|pid| pid.as_u32()),
                 name: normalize_name(&p.name().to_string_lossy()),
@@ -131,13 +156,25 @@ impl Sampler {
                     .map(|arg| arg.to_string_lossy().into_owned())
                     .collect(),
                 cwd: p.cwd().map(|dir| dir.to_string_lossy().into_owned()),
-                cores: p.cpu_usage() / 100.0,
+                cores,
                 rss_bytes: p.memory(),
                 started: p.start_time(),
             })
             .collect();
+        self.last = Some((now, times));
         (stats, procs)
     }
+}
+
+/// Average cores spent between two readings of a process's total CPU time. Capped at
+/// the machine's logical cores, since the readings and the clock aren't taken at the
+/// same instant.
+fn cores_between(before_ms: u64, now_ms: u64, elapsed: Duration, logical: f32) -> f32 {
+    let elapsed_ms = elapsed.as_secs_f32() * 1000.0;
+    if elapsed_ms <= 0.0 {
+        return 0.0;
+    }
+    (now_ms.saturating_sub(before_ms) as f32 / elapsed_ms).min(logical)
 }
 
 fn normalize_name(name: &str) -> String {
@@ -326,6 +363,19 @@ impl UnbrokeredTracker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_process_first_seen_is_credited_with_all_it_spent() {
+        let two_seconds = Duration::from_secs(2);
+        // Born since the last sample, 3 s of CPU in 2 s: a build using a core and a half.
+        assert_eq!(cores_between(0, 3000, two_seconds, 12.0), 1.5);
+        // Seen before: only what it spent since.
+        assert_eq!(cores_between(10_000, 11_000, two_seconds, 12.0), 0.5);
+        // A clock that disagrees with the readings can't claim more than the machine has.
+        assert_eq!(cores_between(0, 60_000, two_seconds, 12.0), 12.0);
+        assert_eq!(cores_between(500, 400, two_seconds, 12.0), 0.0);
+        assert_eq!(cores_between(0, 1000, Duration::ZERO, 12.0), 0.0);
+    }
 
     fn proc(pid: u32, parent: Option<u32>, name: &str, cores: f32) -> Proc {
         Proc {
