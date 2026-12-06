@@ -15,4 +15,4 @@ tokio = { version = "1.54.1", features = ["io-util", "net", "time", "rt", "macro
 toml = "1.1.8"
 
 [target."cfg(windows)".dependencies]
-windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Threading"] }
+windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Threading"] }
