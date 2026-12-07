@@ -89,6 +89,11 @@ see, and short-lived compilers are most of a build. Nothing can leave the job: C
 their children out of any job that permits it, which would lose everything run through `bash -c`. `srmctl history` compares this with what was
 claimed, so wrong slot counts are visible.
 
+On Linux `srmctl run` gets the same totals from the kernel's own counters, as `time` does: each
+process's CPU in `/proc`, including its children's once it has waited for them, plus what its own
+waited-for children spent. It makes itself a child subreaper, so a process whose parent exits stays
+in the tree rather than going to init.
+
 **Heavy commands outside the budget are stopped before they run.** `clients/compute-budget-hook.mjs`
 is a Claude Code `PreToolUse` hook, installed to `~/.claude/hooks/`. It denies a shell command that
 starts something heavy (`cargo test`, `bun test`, `playwright test`, `ctest`, …) outside `srmctl run`,

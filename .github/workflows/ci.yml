@@ -47,11 +47,7 @@ jobs:
       # Linux runs srmd and srmctl. The tray app is Windows-only.
       - run: cargo clippy -p srm-proto -p srmd -p srmctl --all-targets --locked -- -D warnings
       - run: cargo build -p srmd -p srmctl --locked
-      # The skipped tests fail on Linux: a lease's CPU use isn't measured (ISSUES.md).
-      - run: >-
-          cargo test -p srm-proto -p srmd -p srmctl --locked --
-          --skip a_running_lease_shows_its_live_process_usage
-          --skip spending_is_measured_and_kept
+      - run: cargo test -p srm-proto -p srmd -p srmctl --locked
       - run: node --test clients/cpu-slots.test.mjs clients/compute-budget-hook.test.mjs
 
   app:

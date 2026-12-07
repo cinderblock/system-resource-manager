@@ -38,20 +38,3 @@ Right after cutover it showed `node bin.js`, pid 17116, 155 processes, 11.3 GiB,
 That looks like an agent host rather than a build. The rule is any build-tool name staying
 above one core (`BUILD_TOOLS` in `crates/srmd/src/sampler.rs`), so `node` and `bun` match
 long-lived servers. It went away by itself, but expect some noise until the rule is tuned.
-
-## Lease CPU use reads as nearly zero on Linux
-
-On GitHub's `ubuntu-latest` (PR #1, 2026-11-07), two tests in `crates/srmctl/tests/broker.rs` fail
-every run, and pass on Windows:
-
-- `spending_is_measured_and_kept`: `2 s of CPU measured as 0.050480869073781964` (and `0.0701...`).
-- `a_running_lease_shows_its_live_process_usage`: the top process isn't `node`
-  (`usage["top"][0]["name"].starts_with("node")` fails).
-
-So on Linux `srmd` doesn't attribute a lease's child processes to it, which matters for the servers'
-history and the "using N cores" display. CI skips both tests on Linux until it's fixed.
-
-Update 2026-12-06: after the sampler started counting a process from the first sample that sees it,
-CI run 47712608052 measured the same 2 s as `0.5286359881223149`, and the `node` check still fails.
-Better, not fixed. On Windows `srmctl run` reports exact totals from its job object, while on Linux
-nothing reports them, so the daemon has only its samples to go on.

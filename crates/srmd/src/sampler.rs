@@ -106,15 +106,20 @@ impl Sampler {
             .refresh_memory_specifics(MemoryRefreshKind::nothing().with_ram());
         // Command lines and working directories are read once per process and cached:
         // they need a handle and a walk through the target's memory.
-        self.system.refresh_processes_specifics(
-            ProcessesToUpdate::All,
-            true,
-            ProcessRefreshKind::nothing()
-                .with_cpu()
-                .with_memory()
-                .with_cmd(UpdateKind::OnlyIfNotSet)
-                .with_cwd(UpdateKind::OnlyIfNotSet),
-        );
+        let kind = ProcessRefreshKind::nothing()
+            .with_cpu()
+            .with_memory()
+            // On Linux sysinfo lists every thread as a process of its own, whose parent
+            // is its process. A tree walk then counts each thread's CPU twice: once on
+            // its own and again in its process's total.
+            .without_tasks()
+            .with_cmd(UpdateKind::OnlyIfNotSet)
+            .with_cwd(UpdateKind::OnlyIfNotSet);
+        // For `program_name`. Windows names a process by its executable already.
+        #[cfg(target_os = "linux")]
+        let kind = kind.with_exe(UpdateKind::OnlyIfNotSet);
+        self.system
+            .refresh_processes_specifics(ProcessesToUpdate::All, true, kind);
 
         let stats = SystemStats {
             cpu_percent: self.system.global_cpu_usage(),
@@ -149,7 +154,7 @@ impl Sampler {
             .map(|(p, cores)| Proc {
                 pid: p.pid().as_u32(),
                 parent: p.parent().map(|pid| pid.as_u32()),
-                name: normalize_name(&p.name().to_string_lossy()),
+                name: program_name(p),
                 cmd: p
                     .cmd()
                     .iter()
@@ -175,6 +180,18 @@ fn cores_between(before_ms: u64, now_ms: u64, elapsed: Duration, logical: f32) -
         return 0.0;
     }
     (now_ms.saturating_sub(before_ms) as f32 / elapsed_ms).min(logical)
+}
+
+/// The program a process runs. Linux's own name for a process is its main thread's, which
+/// the program can change: node calls itself `MainThread`. Its executable can't change.
+/// (Another user's executable can't be read, so that falls back to the thread's name.)
+fn program_name(p: &sysinfo::Process) -> String {
+    #[cfg(target_os = "linux")]
+    if let Some(file) = p.exe().and_then(Path::file_name) {
+        let file = file.to_string_lossy();
+        return normalize_name(file.strip_suffix(" (deleted)").unwrap_or(&file));
+    }
+    normalize_name(&p.name().to_string_lossy())
 }
 
 fn normalize_name(name: &str) -> String {
@@ -228,18 +245,9 @@ pub fn index_children(procs: &[Proc]) -> HashMap<u32, Vec<usize>> {
     children
 }
 
-/// `root` and all its descendants that are still running.
-pub fn tree(
-    root: u32,
-    procs: &[Proc],
-    children: &HashMap<u32, Vec<usize>>,
-    by_pid: &HashMap<u32, usize>,
-) -> Vec<usize> {
-    tree_until(root, &HashSet::new(), procs, children, by_pid)
-}
-
-/// The same, without going past any process in `stop`.
-fn tree_until(
+/// `root` and all its descendants that are still running, without going past any
+/// process in `stop`.
+pub fn tree_until(
     root: u32,
     stop: &HashSet<u32>,
     procs: &[Proc],
@@ -448,7 +456,13 @@ mod tests {
     #[test]
     fn a_tree_collects_every_descendant() {
         let procs = tool_tree();
-        let found = tree(3, &procs, &index_children(&procs), &pid_map(&procs));
+        let found = tree_until(
+            3,
+            &HashSet::new(),
+            &procs,
+            &index_children(&procs),
+            &pid_map(&procs),
+        );
         let (cores, _, top) = summarize(&found, &procs);
         assert_eq!(found.len(), 4);
         assert!((cores - 2.6).abs() < 1e-6);
@@ -462,7 +476,14 @@ mod tests {
         // came back as something unrelated.
         procs[2].started = 100;
         assert_eq!(
-            tree(3, &procs, &index_children(&procs), &pid_map(&procs)).len(),
+            tree_until(
+                3,
+                &HashSet::new(),
+                &procs,
+                &index_children(&procs),
+                &pid_map(&procs)
+            )
+            .len(),
             1
         );
     }

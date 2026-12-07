@@ -299,6 +299,9 @@ impl Shared {
             procs.iter().enumerate().map(|(i, p)| (p.pid, i)).collect();
         let children = sampler::index_children(procs);
         let mut leased = HashSet::new();
+        // On Linux the daemon starts as a child of the first `srmctl` that needs it, and its
+        // own work isn't that lease's.
+        let daemon = HashSet::from([std::process::id()]);
 
         let mut state = self.lock();
         let holders: Vec<(LeaseId, u32)> = state.broker.holders().map(|l| (l.id, l.pid)).collect();
@@ -307,7 +310,7 @@ impl Shared {
             let track = state.tracks.entry(id).or_default();
             // The tree as well as the reported list: a client's job can't hold anything
             // that left it, and a tree can't see past a parent that has exited.
-            let mut members = sampler::tree(root, procs, &children, &by_pid);
+            let mut members = sampler::tree_until(root, &daemon, procs, &children, &by_pid);
             members.extend(
                 track
                     .reported_pids

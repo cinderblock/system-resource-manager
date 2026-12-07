@@ -173,11 +173,217 @@ mod imp {
 }
 
 #[cfg(unix)]
+fn lower_priority(command: &mut Command, low: bool) {
+    if low {
+        // SAFETY: `nice` is async-signal-safe, so it's allowed between fork and
+        // exec. Failure leaves the priority unchanged, which is harmless.
+        unsafe {
+            command.pre_exec(|| {
+                libc::nice(10);
+                Ok(())
+            });
+        }
+    }
+}
+
+/// On Linux the totals come from the kernel's own counters, as `time` gets them:
+///
+/// - Each process in the tree, from `/proc/<pid>/stat`: its own CPU time, and its
+///   children's once it has waited for them.
+/// - This process's waited-for children, from `getrusage`: the command itself once it
+///   exits, and anything orphaned under it.
+///
+/// A process that dies moves its time to whoever waits for it, so the sum holds as the
+/// tree changes. This process is a child subreaper, so a process whose parent exits
+/// comes to it rather than to init: it stays in the tree, and this process waits for it,
+/// so its time is counted too.
+#[cfg(target_os = "linux")]
+mod imp {
+    use super::*;
+    use std::collections::{HashMap, HashSet};
+
+    pub struct Job {
+        this: u32,
+        /// The command. Tokio waits for it, so it must never be reaped here.
+        command: u32,
+        /// Children this process had before the command, such as a daemon it started.
+        /// They aren't the command's.
+        before: HashSet<u32>,
+        /// What this process's waited-for children had spent before the command.
+        reaped_before: f64,
+        ticks_per_second: f64,
+    }
+
+    struct Stat {
+        parent: u32,
+        zombie: bool,
+        /// Its own time and its waited-for children's, in clock ticks.
+        ticks: u64,
+    }
+
+    /// One `/proc/<pid>/stat` line. The name is in parentheses and may hold spaces and
+    /// parentheses itself, so the fields are counted from the last `)`.
+    fn parse_stat(text: &str) -> Option<Stat> {
+        let fields: Vec<&str> = text
+            .get(text.rfind(')')? + 1..)?
+            .split_whitespace()
+            .collect();
+        // Fields 3 (state), 4 (ppid), and 14 to 17 (utime, stime, cutime, cstime).
+        let number = |field: usize| fields.get(field - 3)?.parse::<i64>().ok();
+        let ticks = (14..=17).map(number).sum::<Option<i64>>()?;
+        Some(Stat {
+            parent: u32::try_from(number(4)?).ok()?,
+            zombie: fields.first() == Some(&"Z"),
+            ticks: u64::try_from(ticks).ok()?,
+        })
+    }
+
+    /// Every process, by pid. One that exits while this reads is left out; its time is
+    /// with its parent.
+    fn processes() -> std::io::Result<HashMap<u32, Stat>> {
+        let mut stats = HashMap::new();
+        for entry in std::fs::read_dir("/proc")? {
+            let entry = entry?;
+            let Some(pid) = entry.file_name().to_str().and_then(|n| n.parse().ok()) else {
+                continue;
+            };
+            if let Some(stat) = std::fs::read_to_string(entry.path().join("stat"))
+                .ok()
+                .as_deref()
+                .and_then(parse_stat)
+            {
+                stats.insert(pid, stat);
+            }
+        }
+        Ok(stats)
+    }
+
+    fn children_of(this: u32, stats: &HashMap<u32, Stat>) -> HashSet<u32> {
+        stats
+            .iter()
+            .filter(|(_, stat)| stat.parent == this)
+            .map(|(pid, _)| *pid)
+            .collect()
+    }
+
+    /// CPU seconds spent by every child this process has waited for.
+    fn reaped_seconds() -> f64 {
+        // SAFETY: all-zero is a valid `rusage`, and the pointer is to a live one.
+        let usage = unsafe {
+            let mut usage: libc::rusage = std::mem::zeroed();
+            libc::getrusage(libc::RUSAGE_CHILDREN, &mut usage);
+            usage
+        };
+        let seconds = |t: libc::timeval| t.tv_sec as f64 + t.tv_usec as f64 / 1e6;
+        seconds(usage.ru_utime) + seconds(usage.ru_stime)
+    }
+
+    impl Job {
+        pub fn usage(&self) -> Option<Usage> {
+            let mut stats = processes().ok()?;
+            let mut tree: HashMap<u32, Vec<u32>> = HashMap::new();
+            for (pid, stat) in &stats {
+                tree.entry(stat.parent).or_default().push(*pid);
+            }
+
+            // Orphans that have died under this process. Waiting for them moves their
+            // time into `reaped_seconds`, so they leave the sum over the tree.
+            for pid in tree.get(&self.this).into_iter().flatten() {
+                if stats[pid].zombie && *pid != self.command && !self.before.contains(pid) {
+                    // SAFETY: a plain wait on a child that only this code waits for.
+                    let done =
+                        unsafe { libc::waitpid(*pid as i32, std::ptr::null_mut(), libc::WNOHANG) };
+                    if done == *pid as i32 {
+                        stats.remove(pid);
+                    }
+                }
+            }
+
+            let mut pids = vec![self.this];
+            let mut ticks = 0;
+            let mut stack: Vec<u32> = tree
+                .get(&self.this)
+                .into_iter()
+                .flatten()
+                .filter(|pid| !self.before.contains(pid))
+                .copied()
+                .collect();
+            while let Some(pid) = stack.pop() {
+                let Some(stat) = stats.get(&pid) else {
+                    continue;
+                };
+                pids.push(pid);
+                ticks += stat.ticks;
+                stack.extend(tree.get(&pid).into_iter().flatten());
+            }
+            let cpu_seconds =
+                ticks as f64 / self.ticks_per_second + (reaped_seconds() - self.reaped_before);
+            Some(Usage { pids, cpu_seconds })
+        }
+    }
+
+    /// The children this process already has, and the clock tick, before the command.
+    fn prepare(this: u32) -> Result<(HashSet<u32>, f64), String> {
+        let before = processes()
+            .map(|stats| children_of(this, &stats))
+            .map_err(|e| format!("can't read /proc ({e})"))?;
+        // SAFETY: plain integer arguments; no memory of ours is touched.
+        if unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) } != 0 {
+            let e = std::io::Error::last_os_error();
+            return Err(format!("can't become a subreaper ({e})"));
+        }
+        // SAFETY: as above.
+        let ticks = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+        if ticks <= 0 {
+            return Err("can't read the clock tick".into());
+        }
+        Ok((before, ticks as f64))
+    }
+
+    pub fn spawn(command: &mut Command, low: bool) -> std::io::Result<(Child, Option<Job>)> {
+        lower_priority(command, low);
+        let this = std::process::id();
+        let prepared = prepare(this);
+        let reaped_before = reaped_seconds();
+        let child = command.spawn()?;
+        let (before, ticks_per_second) = match prepared {
+            Ok(prepared) => prepared,
+            Err(e) => {
+                eprintln!("srmctl: {e}; running without exact accounting");
+                return Ok((child, None));
+            }
+        };
+        let job = child.id().map(|command| Job {
+            this,
+            command,
+            before,
+            reaped_before,
+            ticks_per_second,
+        });
+        Ok((child, job))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn a_stat_line_is_read_past_a_name_with_spaces_and_parentheses() {
+            let line = "4242 (a (b) c) Z 17 4242 4242 0 -1 4194560 100 0 0 0 \
+                        30 12 5 7 20 0 1 0 999 0 0";
+            let stat = parse_stat(line).unwrap();
+            assert_eq!(stat.parent, 17);
+            assert!(stat.zombie);
+            assert_eq!(stat.ticks, 30 + 12 + 5 + 7);
+        }
+    }
+}
+
+/// Elsewhere the daemon's tree walk does the accounting.
+#[cfg(all(unix, not(target_os = "linux")))]
 mod imp {
     use super::*;
 
-    /// The kernel's process groups give no totals, so on Linux the daemon's tree walk
-    /// does the accounting.
     pub struct Job;
 
     impl Job {
@@ -187,16 +393,7 @@ mod imp {
     }
 
     pub fn spawn(command: &mut Command, low: bool) -> std::io::Result<(Child, Option<Job>)> {
-        if low {
-            // SAFETY: `nice` is async-signal-safe, so it's allowed between fork and
-            // exec. Failure leaves the priority unchanged, which is harmless.
-            unsafe {
-                command.pre_exec(|| {
-                    libc::nice(10);
-                    Ok(())
-                });
-            }
-        }
+        lower_priority(command, low);
         command.spawn().map(|child| (child, None))
     }
 }
