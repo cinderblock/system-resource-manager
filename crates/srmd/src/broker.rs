@@ -225,7 +225,9 @@ impl Broker {
         let id = self.next_id;
         self.next_id += 1;
         self.index.insert(id, request.pool.clone());
-        let amount = request.amount.max(1);
+        // Capped as its first request was, so a restart doesn't inflate it. Whether the
+        // pool has room doesn't matter: the work is running either way.
+        let amount = request.amount.clamp(1, pool.capacity);
         pool.holders.push(Lease {
             id,
             pool: request.pool,
@@ -682,9 +684,12 @@ mod tests {
             queued_since: None,
             contention: false,
         };
-        b.adopt(request, None, 0, 0).unwrap();
+        let grant = b.adopt(request, None, 0, 0).unwrap();
+        // Capped at the pool, as the original grant was, but counted on top of the
+        // holder already there.
+        assert_eq!(grant.amount, 2);
         let pool = &b.snapshot()[0];
-        assert_eq!(pool.used, 5);
+        assert_eq!(pool.used, 4);
         assert!(
             !granted(&ask(&mut b, 1, 1)),
             "over budget: nothing else starts"
