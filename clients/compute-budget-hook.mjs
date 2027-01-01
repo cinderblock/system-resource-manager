@@ -98,9 +98,9 @@ export function unbudgeted(command) {
 export function reason(found) {
   return [
     `\`${found}\` is heavy work, and this command runs it outside the machine's compute budget.`,
-    `Run it inside the budget, with slots matching its parallelism (see the compute-budget skill):`,
+    `If this machine has a build host (\`rbuild\`), run it there. Otherwise run it inside the budget, with slots`,
+    `matching its parallelism (see the compute-budget skill):`,
     `  ~/.srm/bin/srmctl run --slots N --label "<repo> <what>" -- <command>`,
-    `or on the build host with \`rbuild\` if the repo is allowed there.`,
     `If it really is small (an incremental build of one crate, a single test), add \`# srm: small\` to the command.`,
   ].join("\n");
 }
