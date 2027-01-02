@@ -37,7 +37,7 @@ const LONG_WAIT_MS: i64 = 30 * 60 * 1000;
 fn average_cores(lease: &Lease, now: i64) -> Option<f64> {
     let usage = lease.usage.as_ref()?;
     let held_ms = now - lease.granted_at?;
-    (held_ms >= 1000).then(|| usage.cpu_seconds * 1000.0 / held_ms as f64)
+    (held_ms >= 1000).then_some(usage.cpu_seconds * 1000.0 / held_ms as f64)
 }
 
 /// A holder that has averaged well under its claim for a while, with others waiting.

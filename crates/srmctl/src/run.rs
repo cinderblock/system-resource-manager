@@ -5,7 +5,7 @@ use anyhow::Result;
 use srm_proto::client::Client;
 use srm_proto::config::Config;
 use srm_proto::wire::{Request, Response};
-use srm_proto::{now_ms, Lease, LeaseRequest, Millis};
+use srm_proto::{now_ms, Lease, LeaseRequest, Millis, DEFAULT_POOL};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::process::Command;
@@ -29,12 +29,15 @@ pub struct Options {
 }
 
 struct Grant {
+    amount: u32,
     requested_at: Millis,
     granted_at: Millis,
 }
 
 struct Held {
     client: Client,
+    /// What was granted: a claim bigger than the pool is cut to fit.
+    amount: u32,
     requested_at: Millis,
     granted_at: Millis,
 }
@@ -104,6 +107,7 @@ async fn acquire(request: &LeaseRequest) -> Result<Held> {
         if let Some(held) = wait_in_line(&mut client, request, requested_at).await? {
             return Ok(Held {
                 client,
+                amount: held.amount,
                 requested_at: held.requested_at,
                 granted_at: held.granted_at,
             });
@@ -154,6 +158,7 @@ async fn wait_in_line(
                     );
                 }
                 return Ok(Some(Grant {
+                    amount,
                     requested_at,
                     granted_at,
                 }));
@@ -283,10 +288,16 @@ pub async fn run(options: Options) -> Result<i32> {
         }
     };
 
-    let (mut child, job) = job::spawn(&mut program(&command), request.low)?;
+    // Only the CPU pool is counted in cores.
+    let cores = (request.pool == DEFAULT_POOL).then(|| {
+        held.as_ref()
+            .map_or(request.amount, |held| held.amount)
+            .max(1)
+    });
+    let (mut child, job) = job::spawn(&mut program(&command), request.low, cores)?;
     let job = job.map(Arc::new);
     let (finished, on_finish) = oneshot::channel();
-    let holder = held.map(|held| tokio::spawn(hold(held, request, job, on_finish)));
+    let holder = held.map(|held| tokio::spawn(hold(held, request, job.clone(), on_finish)));
 
     // The console delivers Ctrl-C to the child too, so the right response is to stay
     // around for its exit code rather than to die first and orphan it.
@@ -296,6 +307,9 @@ pub async fn run(options: Options) -> Result<i32> {
             _ = tokio::signal::ctrl_c() => {}
         }
     };
+    if let (Some(job), Some(_)) = (&job, cores) {
+        job.uncap();
+    }
     if let Some(holder) = holder {
         let _ = finished.send(());
         // Bounded, because a daemon stuck on the far side of the pipe must not hold

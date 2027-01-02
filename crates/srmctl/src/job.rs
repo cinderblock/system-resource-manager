@@ -1,6 +1,6 @@
 //! Running a child inside a container the OS accounts for.
 //!
-//! On Windows that is a Job Object, and it does three things nothing else can:
+//! On Windows that is a Job Object, and it does four things nothing else can:
 //!
 //! - Its priority limit applies to every process in it, for its whole life. Setting a
 //!   priority on the child races the processes it starts in its first milliseconds.
@@ -8,6 +8,8 @@
 //!   already exited, which breaks any walk of the parent/child tree.
 //! - Its CPU total includes processes that have exited. A build's short-lived
 //!   compilers are most of its work, and a sampler misses them.
+//! - Its CPU rate is a hard limit on all of them together, so a command can't spend more
+//!   cores than it claimed, however many threads it starts.
 //!
 //! The wrapper joins the job itself before starting the child, so the child is born
 //! inside it: nothing it starts in its first milliseconds escapes, and there is no moment
@@ -18,6 +20,8 @@
 //! Once the child is running the job isn't kill-on-close. Build tools leave servers
 //! behind on purpose (`sccache`, `mspdbsrv`), and ending the wrapper shouldn't end those.
 //! It is until then, so a wrapper killed while starting the child takes the child with it.
+//! The CPU limit is lifted when the command ends, for the same reason: a server left behind
+//! works for later builds too. (One left by a killed wrapper keeps its limit.)
 
 use std::process::ExitStatus;
 use tokio::process::{Child, Command};
@@ -34,7 +38,17 @@ mod imp {
     use std::ptr::{null, null_mut};
     use windows_sys::Win32::Foundation::HANDLE;
     use windows_sys::Win32::System::JobObjects::*;
-    use windows_sys::Win32::System::Threading::{GetCurrentProcess, BELOW_NORMAL_PRIORITY_CLASS};
+    use windows_sys::Win32::System::Threading::{
+        GetActiveProcessorCount, GetCurrentProcess, ALL_PROCESSOR_GROUPS,
+        BELOW_NORMAL_PRIORITY_CLASS,
+    };
+
+    /// Tells an `srmctl run` inside this one how many cores it's sharing. Windows takes a
+    /// nested job's rate as a portion of the outer job's, not of the machine.
+    const CAP_VAR: &str = "SRMCTL_CPU_CAP";
+
+    /// `CpuRate` counts cycles per this many.
+    const WHOLE: u32 = 10_000;
 
     /// More than any build has running at once. A list that doesn't fit is reported
     /// truncated rather than failed: accounting is still useful without the last few.
@@ -81,6 +95,52 @@ mod imp {
         Ok(())
     }
 
+    /// The `CpuRate` that gives `cores` out of `available`, or `None` if that's all of them.
+    fn rate(cores: u32, available: u32) -> Option<u32> {
+        (cores < available).then(|| (cores * WHOLE / available).max(1))
+    }
+
+    /// The cores this process can use: an outer run's cap, or the whole machine.
+    fn available_cores() -> std::io::Result<u32> {
+        if let Some(cap) = std::env::var(CAP_VAR).ok().and_then(|v| v.parse().ok()) {
+            return Ok(cap);
+        }
+        // SAFETY: a plain integer argument; no memory of ours is touched.
+        match unsafe { GetActiveProcessorCount(ALL_PROCESSOR_GROUPS) } {
+            0 => Err(std::io::Error::last_os_error()),
+            count => Ok(count),
+        }
+    }
+
+    fn set_rate(job: &Job, rate: u32) -> std::io::Result<()> {
+        let limit = JOBOBJECT_CPU_RATE_CONTROL_INFORMATION {
+            ControlFlags: JOB_OBJECT_CPU_RATE_CONTROL_ENABLE | JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP,
+            Anonymous: JOBOBJECT_CPU_RATE_CONTROL_INFORMATION_0 { CpuRate: rate },
+        };
+        // SAFETY: the pointer and size describe `limit`, which outlives the call.
+        let ok = unsafe {
+            SetInformationJobObject(
+                job.handle,
+                JobObjectCpuRateControlInformation,
+                (&raw const limit).cast(),
+                size_of::<JOBOBJECT_CPU_RATE_CONTROL_INFORMATION>() as u32,
+            )
+        };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    /// Hold everything in the job to `cores` between them, and tell `command` so.
+    fn cap(job: &Job, command: &mut Command, cores: u32) -> std::io::Result<()> {
+        if let Some(rate) = rate(cores, available_cores()?) {
+            set_rate(job, rate)?;
+            command.env(CAP_VAR, cores.to_string());
+        }
+        Ok(())
+    }
+
     fn create(low: bool) -> std::io::Result<Job> {
         // SAFETY: both arguments are optional and null asks for an anonymous job with
         // default security. The handle is checked before use and owned by `Job`.
@@ -94,6 +154,13 @@ mod imp {
     }
 
     impl Job {
+        /// Once the command has ended, so what it leaves behind isn't held to its claim.
+        pub fn uncap(&self) {
+            if let Err(e) = set_rate(self, WHOLE) {
+                eprintln!("srmctl: anything left running keeps this command's CPU limit ({e})");
+            }
+        }
+
         pub fn usage(&self) -> Option<Usage> {
             // SAFETY: the out-pointer and size describe a live, plain-data struct.
             let cpu_seconds = unsafe {
@@ -142,11 +209,17 @@ mod imp {
         }
     }
 
-    pub fn spawn(command: &mut Command, low: bool) -> std::io::Result<(Child, Option<Job>)> {
+    pub fn spawn(
+        command: &mut Command,
+        low: bool,
+        cores: Option<u32>,
+    ) -> std::io::Result<(Child, Option<Job>)> {
         let job = match create(low) {
             Ok(job) => job,
             Err(e) => {
-                eprintln!("srmctl: no job object ({e}); running without exact accounting");
+                eprintln!(
+                    "srmctl: no job object ({e}); running without exact accounting or a CPU limit"
+                );
                 return command.spawn().map(|child| (child, None));
             }
         };
@@ -156,10 +229,16 @@ mod imp {
         let joined = unsafe { AssignProcessToJobObject(job.handle, GetCurrentProcess()) };
         if joined == 0 {
             eprintln!(
-                "srmctl: couldn't join job ({}); running without exact accounting",
+                "srmctl: couldn't join job ({}); running without exact accounting or a CPU limit",
                 std::io::Error::last_os_error()
             );
             return command.spawn().map(|child| (child, None));
+        }
+
+        if let Some(cores) = cores {
+            if let Err(e) = cap(&job, command, cores) {
+                eprintln!("srmctl: couldn't limit CPU to {cores} cores ({e}); running without");
+            }
         }
 
         let child = command.spawn();
@@ -169,6 +248,20 @@ mod imp {
             eprintln!("srmctl: anything left running will end with this command ({e})");
         }
         Ok((child?, Some(job)))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn a_rate_is_the_claims_share_of_whats_available() {
+            assert_eq!(rate(3, 12), Some(2_500));
+            // Inside a run capped at 2, 1 core is half of it, not a twelfth.
+            assert_eq!(rate(1, 2), Some(5_000));
+            assert_eq!(rate(2, 2), None);
+            assert_eq!(rate(4, 2), None);
+        }
     }
 }
 
@@ -279,6 +372,8 @@ mod imp {
     }
 
     impl Job {
+        pub fn uncap(&self) {}
+
         pub fn usage(&self) -> Option<Usage> {
             let mut stats = processes().ok()?;
             let mut tree: HashMap<u32, Vec<u32>> = HashMap::new();
@@ -340,7 +435,11 @@ mod imp {
         Ok((before, ticks as f64))
     }
 
-    pub fn spawn(command: &mut Command, low: bool) -> std::io::Result<(Child, Option<Job>)> {
+    pub fn spawn(
+        command: &mut Command,
+        low: bool,
+        _cores: Option<u32>,
+    ) -> std::io::Result<(Child, Option<Job>)> {
         lower_priority(command, low);
         let this = std::process::id();
         let prepared = prepare(this);
@@ -387,12 +486,18 @@ mod imp {
     pub struct Job;
 
     impl Job {
+        pub fn uncap(&self) {}
+
         pub fn usage(&self) -> Option<Usage> {
             None
         }
     }
 
-    pub fn spawn(command: &mut Command, low: bool) -> std::io::Result<(Child, Option<Job>)> {
+    pub fn spawn(
+        command: &mut Command,
+        low: bool,
+        _cores: Option<u32>,
+    ) -> std::io::Result<(Child, Option<Job>)> {
         lower_priority(command, low);
         command.spawn().map(|child| (child, None))
     }

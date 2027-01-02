@@ -29,7 +29,8 @@ struct Cli {
 enum Command {
     /// Wait for a lease, then run a command inside it
     Run {
-        /// How much of the pool to claim. Match what the command really spends.
+        /// How much of the pool to claim. Match what the command really spends: on Windows,
+        /// a claim on the CPU pool is also the most cores it can use
         #[arg(long, default_value_t = 1)]
         slots: u32,
         /// Which pool to claim from
