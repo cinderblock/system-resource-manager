@@ -26,6 +26,9 @@ srmctl run --slots 3 --label "svdsa tests" --low -- bun run test
 
 `--low` runs the whole process tree below normal priority, so it yields to anything interactive.
 
+On Windows a run can't use more cores than the slots it was given, so claim what the command needs: with
+the default of 1, a parallel build gets one core.
+
 In an agent session (`CLAUDE_CODE_SESSION_ID` is set), a run that is still queued after 110 minutes
 gives up before the harness's 2-hour limit kills it, and exits 75 (`EX_TEMPFAIL`) having run nothing.
 Running the same command again keeps its place. `--max-wait <minutes>` sets the limit; `0` waits for
@@ -88,6 +91,13 @@ process list and a CPU total that includes processes that have already exited, w
 see, and short-lived compilers are most of a build. Nothing can leave the job: Cygwin and MSYS break
 their children out of any job that permits it, which would lose everything run through `bash -c`. `srmctl history` compares this with what was
 claimed, so wrong slot counts are visible.
+
+**On Windows a claim is also a limit.** The same Job Object holds the whole tree to as many cores as it
+has slots: a run that has used its share stops until Windows' next scheduling interval. A run inside
+another shares the outer one's limit. When the command ends the limit is lifted, so a compiler server it
+leaves behind isn't slowed for later builds. Only `srmctl run` on the `cpu` pool is limited. A lease taken
+from JavaScript with `acquire` isn't, because that work runs in the caller's own processes. Nor is
+anything on Linux yet.
 
 On Linux `srmctl run` gets the same totals from the kernel's own counters, as `time` does: each
 process's CPU in `/proc`, including its children's once it has waited for them, plus what its own

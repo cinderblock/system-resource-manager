@@ -122,7 +122,13 @@ Ask what the command actually spends, not what it could use.
 | Something single-threaded | 1 |
 
 Where a tool has its own configured parallelism, the claim must equal it.
-Claiming 2 while spending 4 is worse than not claiming at all — the
+On Windows `srmctl run` enforces it: the whole process tree gets as many
+cores as it has slots and no more, so a parallel build on the default 1
+slot runs on one core. If a run is slow or hits timeouts, check its claim
+before blaming the code.
+
+Work claimed with `acquire` (and everything on Linux) isn't limited. There,
+claiming 2 while spending 4 is worse than not claiming at all — the
 broker then hands out slots it does not have, and reports a machine that
 looks half idle while it is pegged. `srmctl status` marks a run spending
 more than it claimed, and `srmctl history` shows the average.
@@ -132,8 +138,9 @@ waiting for slots that will never exist.
 
 ## Also cap the tool's own parallelism
 
-The budget stops runs colliding; it does not stop ONE run from being too
-greedy, because most tools default to one worker per core:
+Most tools default to one worker per core. Twelve workers sharing a claim of
+3 each run at a quarter speed, which is how tests time out, so match the
+tool's worker count to the claim:
 
 - **Playwright** defaults to half the *logical* cores locally. Set
   `workers` explicitly (svdsa uses 3, overridable with `PW_WORKERS`).

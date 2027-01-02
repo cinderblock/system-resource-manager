@@ -412,6 +412,45 @@ fn msys_children_stay_in_the_job() {
     );
 }
 
+/// Four threads spin for 3 s, then print how many cores they averaged.
+#[cfg(windows)]
+const SPIN: &str = "const {Worker}=require('worker_threads');\
+    for(let i=0;i<4;i++)new Worker('for(;;);',{eval:true});\
+    const t=process.hrtime.bigint(),c=process.cpuUsage();\
+    setTimeout(()=>{const u=process.cpuUsage(c);\
+    console.log((u.user+u.system)*1e3/Number(process.hrtime.bigint()-t));process.exit()},3000)";
+
+#[cfg(windows)]
+#[test]
+fn a_run_cant_use_more_cores_than_it_claimed() {
+    let env = Env::new(&capacity(2));
+    let output = env.run(&["run", "--slots", "1", "--", "node", "-e", SPIN]);
+    let cores: f64 = String::from_utf8_lossy(&output.stdout)
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(cores < 1.4, "claimed 1, used {cores}");
+}
+
+/// Windows takes a nested job's rate as a portion of the outer job's, so the inner run has
+/// to know the outer one's.
+#[cfg(windows)]
+#[test]
+fn a_run_inside_a_run_is_told_the_outer_cap() {
+    let env = Env::new(&capacity(3));
+    let ctl = env!("CARGO_BIN_EXE_srmctl");
+    let show = ["node", "-p", "process.env.SRMCTL_CPU_CAP"];
+    let cap = |args: &[&str]| {
+        let output = env.run(&[args, &show].concat());
+        String::from_utf8_lossy(&output.stdout).trim().to_owned()
+    };
+    assert_eq!(cap(&["run", "--slots", "2", "--"]), "2");
+    let inside = [
+        "run", "--slots", "2", "--", ctl, "run", "--slots", "1", "--",
+    ];
+    assert_eq!(cap(&inside), "1");
+}
+
 #[test]
 fn normal_runs_keep_the_priority_they_inherited() {
     let env = Env::new("");
